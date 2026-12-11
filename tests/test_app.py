@@ -394,3 +394,44 @@ def test_manage_create_company(client, capsys):
     assert "권한과제" not in c.get("/projects").text and "회의록.txt" not in c.get("/archive").text
     assert c.get("/settings/people").status_code == 200   # 그 회사의 관리자
     assert "관리자@" not in c.get("/settings/people").text
+
+
+def test_timestamp_verification_shown(client):
+    """가짜 기관이 진짜로 서명한 증명서 → '정상' (공인 루트 목록에는 없으니 공인 기관은 아님)."""
+    pid = make_project(client, "검증과제", 관리자="leader")
+    content = "검증용 기록".encode()
+    r = client.post("/upload", data={"project_id": pid, "sign_now": "1"},
+                    files={"file": ("검증.txt", content)}, follow_redirects=False)
+    rid = int(r.headers["location"].split("/")[2].split("?")[0])
+    page = client.get(f"/records/{rid}").text
+    assert "증명서 검증" in page and "Test TSA" in page and "기관 서명 확인" in page
+    assert "검증 정상" in page    # 서명의 시간 증명도
+    page = client.post("/verify", files={"file": ("검증.txt", content)}).text
+    assert "시간 증명서 검증" in page and "정상" in page
+
+
+def test_project_export_zip(client):
+    import json
+    add_people(client, "내보내기연구, exp@test.kr")
+    pid = make_project(client, "내보내기/과제", 관리자="leader", 내보내기연구="member")
+    upload_file(client, pid, name="첫번째.txt", sign_now=True)
+    upload_file(client, pid, name="두번째.txt", sign_now=False)
+    r = client.get(f"/projects/{pid}/export.zip")
+    assert r.status_code == 200 and r.headers["content-type"] == "application/zip"
+    z = zipfile.ZipFile(io.BytesIO(r.content))
+    names = z.namelist()
+    assert {"README.txt", "기록목록.xlsx", "project.json"} <= set(names)
+    assert any(n.startswith("records/0001_첫번째/") and n.endswith("manifest.json") for n in names)
+    assert any(n.startswith("records/0001_첫번째/sig_") for n in names)
+    assert any(n.startswith("records/0002_두번째/original") for n in names)
+    summary = json.loads(z.read("project.json"))
+    assert summary["project"]["name"] == "내보내기/과제"
+    assert {m["name"] for m in summary["members"]} == {"관리자", "내보내기연구"}
+    assert [rec["original_name"] for rec in summary["records"]] == ["첫번째.txt", "두번째.txt"]
+    # manifest 지문이 기록의 묶음 지문과 같아요
+    import hashlib
+    m = z.read([n for n in names if n.startswith("records/0001_") and n.endswith("manifest.json")][0])
+    assert hashlib.sha256(m).hexdigest() == summary["records"][0]["bundle_sha256"]
+    # 참여연구원은 통째로 내보내기를 못 해요
+    member = browser_for(client, "내보내기연구")
+    assert member.get(f"/projects/{pid}/export.zip").status_code == 403

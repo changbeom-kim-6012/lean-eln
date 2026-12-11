@@ -7,6 +7,7 @@
   /settings/people  설정 → 구성원 명부 (기업 관리자가 회사 사람을 등록)
   /inbox            서명함 (내가 서명할 기록, 점검할 기록)
   /archive/export.xlsx  기록 목록 엑셀로 받기
+  /projects/{id}/export.zip  프로젝트 통째로 내보내기 (원본·PDF·증명·서명·엑셀)
   /setup /login /logout /invite/{token} /account   처음 설정, 로그인, 초대, 내 정보(비밀번호·OTP)
   /upload           기록 올리기
   /records/{id}     기록 상세 (묶음, 지문, 시간 증명, 누락 검사)
@@ -39,7 +40,8 @@ from .models import (
     LoginSession, Signature, Timestamp, utcnow,
 )
 from .services import bundle as bundle_service
-from .services import excel, signing
+from .services import excel, signing, tsverify
+from .services import export as export_service
 from .services.timestamp import request_all as _request_all_timestamps
 from .services.hashing import sha256_file
 
@@ -925,6 +927,33 @@ def member_rejoin(project_id: int, member_id: int, db: Session = Depends(get_db)
     return _back(project_id, f"{member.name} 님이 다시 참여해요.")
 
 
+@app.get("/projects/{project_id}/export.zip")
+def export_project(project_id: int, db: Session = Depends(get_db), me: Person = Depends(current_user)):
+    """프로젝트 통째로 내보내기. 기업 관리자와 그 프로젝트의 연구책임자만 받을 수 있어요."""
+    project = _get_project(db, me, project_id)
+    _require_manager(project, me)
+    records = db.scalars(
+        select(Record)
+        .where(Record.project_id == project.id)
+        .options(selectinload(Record.project), selectinload(Record.timestamps), selectinload(Record.signatures))
+        .order_by(Record.id)
+    ).all()
+    tmp = tempfile.NamedTemporaryFile(suffix=".zip", delete=False)
+    tmp.close()
+    now_kst = kst(utcnow())
+    export_service.build_project_zip(
+        Path(tmp.name), project, records, project.members, me.company.name, kst, now_kst, ROLES,
+    )
+    from starlette.background import BackgroundTask
+
+    filename = quote(f"{export_service.safe_name(project.name, 40)}_내보내기_{now_kst[:10].replace('-', '')}.zip")
+    return FileResponse(
+        tmp.name, media_type="application/zip",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+        background=BackgroundTask(lambda: Path(tmp.name).unlink(missing_ok=True)),
+    )
+
+
 # ---------- 기록 올리기 ----------
 @app.get("/upload")
 def upload_form(request: Request, project_id: int | None = None, db: Session = Depends(get_db), me: Person = Depends(current_user)):
@@ -1054,14 +1083,33 @@ def _get_record(db: Session, me: Person, record_id: int) -> Record:
     return record
 
 
+def _check_record_timestamps(record: Record) -> tuple[dict, dict]:
+    """기록 묶음과 서명들의 시간 증명서를 검증해요. (timestamp.id → 결과, signature.id → 결과 목록)"""
+    folder = Path(record.storage_dir)
+    ts_checks = {}
+    for t in record.timestamps:
+        if t.status == "granted" and t.token_file and (folder / t.token_file).exists():
+            ts_checks[t.id] = tsverify.verify_token((folder / t.token_file).read_bytes(), record.bundle_sha256)
+    sig_checks = {}
+    for sig in record.signatures:
+        sig_checks[sig.id] = [
+            tsverify.verify_token((folder / t["file"]).read_bytes(), sig.payload_sha256)
+            for t in sig.timestamp_results
+            if t.get("ok") and t.get("file") and (folder / t["file"]).exists()
+        ]
+    return ts_checks, sig_checks
+
+
 @app.get("/records/{record_id}")
 def record_detail(
     record_id: int, request: Request, new: int = 0, msg: str = "", error: str = "",
     db: Session = Depends(get_db), me: Person = Depends(current_user),
 ):
     record = _get_record(db, me, record_id)
+    ts_checks, sig_checks = _check_record_timestamps(record)
     return render(
         request, "record.html", active="archive", record=record, is_new=bool(new),
+        ts_checks=ts_checks, sig_checks=sig_checks,
         warn_ratio=config.TEXT_MISSING_WARN_RATIO, msg=msg, error=error,
         can_write=[m for m in eligible_signers(record, "write") if m.person_id == me.id],
         can_review=[m for m in eligible_signers(record, "review") if m.person_id == me.id],
@@ -1321,10 +1369,11 @@ def verify(request: Request, file: UploadFile = File(...), db: Session = Depends
                 Record.bundle_sha256 == digest,
             )
         )
-        .options(selectinload(Record.project), selectinload(Record.timestamps))
+        .options(selectinload(Record.project), selectinload(Record.timestamps), selectinload(Record.signatures))
         .limit(1)
     )
     matched_as = None
+    ts_checks, sig_checks = (_check_record_timestamps(record) if record is not None else ({}, {}))
     if record is not None:
         if record.original_sha256 == digest:
             matched_as = "원본 파일"
@@ -1334,5 +1383,6 @@ def verify(request: Request, file: UploadFile = File(...), db: Session = Depends
             matched_as = "묶음 기록(manifest.json)"
     return render(
         request, "verify.html", active="verify",
-        result={"digest": digest, "record": record, "matched_as": matched_as, "name": file.filename},
+        result={"digest": digest, "record": record, "matched_as": matched_as, "name": file.filename,
+                "ts_checks": ts_checks, "sig_checks": sig_checks},
     )

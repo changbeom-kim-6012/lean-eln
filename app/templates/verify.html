@@ -15,6 +15,34 @@
     <b>일치해요.</b> "{{ result.name }}"은(는) {{ result.record.created_at | kst }}에 기록된 "{{ result.record.original_name }}"의 {{ result.matched_as }}과(와) 똑같아요.
     <div style="margin-top: 6px">프로젝트: {{ result.record.project.name }} · 시간 증명 {{ result.record.timestamp_ok_count }}곳 · <a href="/records/{{ result.record.id }}">기록 보기</a></div>
   </div>
+  <section class="card" style="max-width: 760px">
+    <h2>시간 증명서 검증</h2>
+    <table>
+      <thead><tr><th>기관</th><th>증명 시각 (한국 시간)</th><th>결과</th></tr></thead>
+      <tbody>
+      {% for t in result.record.timestamps if t.status == 'granted' %}{% set c = result.ts_checks.get(t.id) %}
+        <tr>
+          <td>{{ c.tsa_name if c and c.tsa_name else t.tsa_url }}</td>
+          <td>{{ t.gen_time | kst }}</td>
+          <td>{% if c and c.ok and c.trusted %}<span class="ok">정상 · 공인 기관</span>
+              {% elif c and c.ok %}<span class="ok">정상</span> <span class="hint">(공인 루트 목록에는 없는 기관)</span>
+              {% else %}<span class="warn">실패</span> <span class="hint">{{ c.problems | join(' / ') if c else '증명서 파일 없음' }}</span>{% endif %}</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="3" class="muted">시간 증명이 없어요.</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <p class="hint">"정상"은 증명서 안의 지문이 이 기록과 같고, 기관 서명이 위조·변경되지 않았다는 뜻이에요.
+      "공인 기관"은 그 기관 인증서가 브라우저들이 믿는 공인 루트 인증서까지 이어진다는 뜻이에요.</p>
+    {% if result.record.signatures %}
+    <h2 style="margin-top: 16px">서명</h2>
+    <ul>{% for s in result.record.signatures %}{% set cs = result.sig_checks.get(s.id, []) %}
+      <li>{{ SIGN_KIND[s.kind] }}: <b>{{ s.signer_name }}</b> · {{ s.signed_at | kst }} ·
+        {% if cs and (cs | selectattr('ok') | list | length) == cs | length %}<span class="ok">시간 증명 검증 정상</span>{% else %}<span class="warn">시간 증명 확인 필요</span>{% endif %}</li>
+    {% endfor %}</ul>
+    {% endif %}
+  </section>
   {% else %}
   <div class="box-warn" style="max-width: 760px">
     <b>일치하는 기록이 없어요.</b> 이 파일은 기록된 적이 없거나, 기록한 뒤 내용이 바뀌었어요. (PDF를 다른 프로그램에서 다시 저장해도 지문이 바뀌어요. 내려받은 원래 파일로 확인해 주세요.)

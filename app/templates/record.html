@@ -30,7 +30,10 @@
         {% if sig %}
         <td><b>{{ sig.signer_name }}</b> <span class="muted">({{ ROLES.get(sig.signer_role, sig.signer_role) }}{{ ' · 본인 점검' if sig.self_review }})</span></td>
         <td>{{ sig.signed_at | kst }}</td>
-        <td>{% if sig.timestamp_ok_count %}<span class="ok">{{ sig.timestamp_ok_count }}곳 확인</span>{% else %}<span class="warn">받지 못함</span>{% endif %}</td>
+        <td>{% set cs = sig_checks.get(sig.id, []) %}
+          {% if cs %}{% set good = cs | selectattr('ok') | list | length %}
+            {% if good == cs | length %}<span class="ok">{{ good }}곳 확인 · 검증 정상</span>{% else %}<span class="warn">{{ good }}/{{ cs | length }}곳 검증 정상</span>{% endif %}
+          {% else %}<span class="warn">받지 못함</span>{% endif %}</td>
         <td>{{ sig.comment or '-' }}</td>
         {% else %}
         <td colspan="4" class="muted">{{ '아직 서명 전' if kind == 'write' or record.write_signature else '기록자 서명 뒤에 할 수 있어요' }}</td>
@@ -82,16 +85,22 @@
   <h2>시간 증명 (RFC 3161 타임스탬프)</h2>
   <div class="table-wrap">
   <table>
-    <thead><tr><th>타임스탬프 서버</th><th>결과</th><th>증명 시각 (한국 시간)</th></tr></thead>
+    <thead><tr><th>타임스탬프 서버</th><th>결과</th><th>증명 시각 (한국 시간)</th><th>증명서 검증</th></tr></thead>
     <tbody>
     {% for t in record.timestamps %}
       <tr>
         <td>{{ t.tsa_url }}</td>
         <td>{% if t.status == 'granted' %}<span class="ok">확인</span>{% else %}<span class="warn">실패</span><div class="hint">{{ t.error }}</div>{% endif %}</td>
         <td>{{ t.gen_time | kst }}</td>
+        <td>{% set c = ts_checks.get(t.id) %}
+          {% if not c %}<span class="muted">-</span>
+          {% elif c.ok and c.trusted %}<span class="ok">정상 · 공인 기관</span><div class="hint">{{ c.tsa_name }}</div>
+          {% elif c.ok %}<span class="ok">정상</span><div class="hint">{{ c.tsa_name }} · 기관 서명 확인 (공인 루트 목록에는 없는 기관)</div>
+          {% else %}<span class="warn">실패</span><div class="hint">{{ c.problems | join(' / ') }}</div>{% endif %}
+        </td>
       </tr>
     {% else %}
-      <tr><td colspan="3" class="muted">타임스탬프 서버가 설정되어 있지 않아요.</td></tr>
+      <tr><td colspan="4" class="muted">타임스탬프 서버가 설정되어 있지 않아요.</td></tr>
     {% endfor %}
     </tbody>
   </table>
