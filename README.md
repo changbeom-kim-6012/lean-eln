@@ -63,7 +63,7 @@ docker compose up -d --build     # 처음에는 LibreOffice 설치 때문에 5~1
 docker compose ps                # app, db 가 running 이면 성공
 ```
 
-브라우저에서 `http://서버주소:8000` 으로 접속합니다.
+브라우저에서 `http://서버주소:8080` 으로 접속합니다. (접속 번호는 `.env` 의 `APP_PORT` 로 바꿀 수 있습니다)
 
 ### 4) 업데이트
 

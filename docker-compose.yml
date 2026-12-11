@@ -1,5 +1,5 @@
 # 실행: docker compose up -d --build
-# 접속: http://서버주소:8000
+# 접속: http://서버주소:8080  (.env 의 APP_PORT 로 바꿀 수 있음)
 services:
   app:
     build: .
@@ -12,7 +12,8 @@ services:
       - eln_files:/data/files
     ports:
       # 1단계(로그인 없음)에서는 회사 안에서만 접속하세요. 인터넷에 열지 마세요.
-      - "8000:8000"
+      # 왼쪽 숫자 = 브라우저로 접속할 번호. 다른 프로그램과 겹치면 .env 의 APP_PORT 를 바꾸세요.
+      - "${APP_PORT:-8080}:8000"
     depends_on:
       db:
         condition: service_healthy
