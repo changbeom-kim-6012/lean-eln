@@ -47,3 +47,10 @@ form.inline { display: inline; margin: 0; }
 textarea { resize: vertical; }
 details summary { cursor: pointer; font-size: 14px; }
 @media (max-width: 720px) { .add-member { grid-template-columns: minmax(0, 1fr); } }
+/* 구성원 명부 */
+.person-edit { display: grid; grid-template-columns: 1fr 1.5fr 1fr auto; gap: 8px; align-items: center; }
+.person-edit input { padding: 7px 10px; }
+.pick-table select { min-width: 140px; }
+@media (max-width: 720px) { .person-edit { grid-template-columns: minmax(0, 1fr); } }
+.add-member.add-member-2 { grid-template-columns: 2fr 1fr auto; }
+@media (max-width: 720px) { .add-member.add-member-2 { grid-template-columns: minmax(0, 1fr); } }

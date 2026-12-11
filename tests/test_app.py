@@ -28,18 +28,35 @@ def member_id(client, name, project_id=None):
         return q.order_by(ProjectMember.id.desc()).first().id
 
 
-def make_project(client, **extra):
-    data = {"name": "과제A", "leader_name": "김책임", **extra}
+def person_id(name):
+    from app.db import SessionLocal
+    from app.models import Person
+    with SessionLocal() as db:
+        return db.query(Person).filter_by(name=name).order_by(Person.id.desc()).first().id
+
+
+def add_people(client, *rows):
+    """rows: '이름, 이메일, 부서' 문자열들"""
+    client.post("/settings/people", data={"bulk": "\n".join(rows)})
+
+
+def make_project(client, name="과제A", **roles):
+    """roles: {이름: 역할}"""
+    data = {"name": name}
+    for person_name, role in roles.items():
+        data[f"role_{person_id(person_name)}"] = role
     r = client.post("/projects", data=data, follow_redirects=False)
     return int(r.headers["location"].split("/")[2].split("?")[0])
 
 
 def test_full_flow(client):
     assert client.get("/").status_code == 200
+    add_people(client, "김연구, kim@flow.kr, 연구소", "이연구, lee@flow.kr", "최대표")
     r = client.post("/projects", data={"name": "스마트 처방 시스템", "start_date": "2026-01-01",
-                                        "end_date": "2026-12-31", "leader_name": "김연구",
-                                        "members_text": "이연구\n박연구, park@test.kr",
-                                        "viewers_text": "최대표"}, follow_redirects=False)
+                                        "end_date": "2026-12-31",
+                                        f"role_{person_id('김연구')}": "leader",
+                                        f"role_{person_id('이연구')}": "member",
+                                        f"role_{person_id('최대표')}": "viewer"}, follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"].startswith("/projects/1")
     page = client.get("/projects").text
     assert "스마트 처방 시스템" in page
@@ -76,25 +93,52 @@ def test_upload_to_unknown_project_is_rejected(client):
     assert r.status_code == 404
 
 
+def test_people_directory(client):
+    add_people(client, "가나다, gnd@t.kr, 연구소", "라마바, rmb@t.kr", "가나다2, GND@t.kr")
+    page = client.get("/settings/people").text
+    assert "가나다" in page and "라마바" in page
+    assert "건너뜀" in client.post("/settings/people", data={"bulk": "중복, gnd@t.kr"}).text
+    assert "이메일 형식" in client.post("/settings/people", data={"name": "x", "email": "잘못"}).text
+
+    # 명부에서 이름을 고치면 프로젝트 참여자 이름도 바뀌어요
+    pid = make_project(client, "명부과제", 가나다="leader", 라마바="member")
+    client.post(f"/settings/people/{person_id('라마바')}/edit",
+                data={"name": "라마바(개명)", "email": "rmb@t.kr", "department": "품질"})
+    page = client.get(f"/projects/{pid}").text
+    assert "라마바(개명)" in page and "품질" in page
+
+    # 유일한 연구책임자는 사용 중지할 수 없어요
+    r = client.post(f"/settings/people/{person_id('가나다')}/deactivate")
+    assert "유일한 연구책임자" in r.text
+    # 사용 중지하면 프로젝트에서도 참여 종료
+    r = client.post(f"/settings/people/{person_id('라마바(개명)')}/deactivate")
+    assert "사용 중지했어요" in r.text
+    upload = client.get(f"/upload?project_id={pid}").text
+    assert "라마바(개명)" not in upload
+    # 사용 중지한 사람은 새 프로젝트 후보에도 안 나와요
+    assert f"role_{person_id('라마바(개명)')}" not in client.get("/projects").text
+
+
 def test_project_members_and_roles(client):
-    pid = make_project(client, leader_email="kim@test.kr", members_text="이연구", viewers_text="최대표")
+    add_people(client, "김책임, kim@test.kr", "이연구", "최대표", "정연구, jung@test.kr", "남책임")
+    # 연구책임자 없이는 등록 안 돼요
+    r = client.post("/projects", data={"name": "책임자없음", f"role_{person_id('이연구')}": "member"})
+    assert "연구책임자를 1명 이상" in r.text
+
+    pid = make_project(client, 김책임="leader", 이연구="member", 최대표="viewer")
     page = client.get(f"/projects/{pid}").text
     for text in ["김책임", "kim@test.kr", "이연구", "최대표", "연구책임자", "참여연구원", "열람자"]:
         assert text in page
 
-    leader, viewer = member_id(client, "김책임"), member_id(client, "최대표")
+    leader, viewer = member_id(client, "김책임", pid), member_id(client, "최대표", pid)
     # 하나뿐인 연구책임자는 역할을 바꾸거나 참여 종료할 수 없어요
-    r = client.post(f"/projects/{pid}/members/{leader}/role", data={"role": "member"})
-    assert "최소 1명" in r.text
-    r = client.post(f"/projects/{pid}/members/{leader}/leave")
-    assert "최소 1명" in r.text
+    assert "최소 1명" in client.post(f"/projects/{pid}/members/{leader}/role", data={"role": "member"}).text
+    assert "최소 1명" in client.post(f"/projects/{pid}/members/{leader}/leave").text
 
-    # 참여자 추가, 같은 이메일 중복은 막아요
-    client.post(f"/projects/{pid}/members", data={"name": "정연구", "email": "jung@test.kr", "role": "leader"})
-    r = client.post(f"/projects/{pid}/members", data={"name": "정연구2", "email": "JUNG@test.kr", "role": "member"})
+    # 명부에서 골라 추가, 이미 참여 중이면 막아요
+    client.post(f"/projects/{pid}/members", data={"person_id": person_id("정연구"), "role": "leader"})
+    r = client.post(f"/projects/{pid}/members", data={"person_id": person_id("정연구"), "role": "member"})
     assert "이미 참여 중" in r.text
-    r = client.post(f"/projects/{pid}/members", data={"name": "x", "email": "잘못된주소", "role": "member"})
-    assert "이메일 형식" in r.text
 
     # 책임자가 2명이 되면 원래 책임자를 연구원으로 바꿀 수 있어요
     r = client.post(f"/projects/{pid}/members/{leader}/role", data={"role": "member"})
@@ -105,16 +149,15 @@ def test_project_members_and_roles(client):
                     files={"file": ("a.txt", b"x")})
     assert r.status_code == 400
     # 다른 프로젝트 참여자로도 올릴 수 없어요
-    other = make_project(client, name="과제B", leader_name="남책임")
-    r = client.post("/upload", data={"project_id": other, "writer_member_id": member_id(client, "이연구")},
+    other = make_project(client, "과제B", 남책임="leader")
+    r = client.post("/upload", data={"project_id": other, "writer_member_id": member_id(client, "이연구", pid)},
                     files={"file": ("a.txt", b"x")})
     assert r.status_code == 400
 
     # 참여 종료 → 기록자 목록에서 빠지고, 다시 참여하면 돌아와요
-    lee = member_id(client, "이연구")
+    lee = member_id(client, "이연구", pid)
     client.post(f"/projects/{pid}/members/{lee}/leave")
-    upload_page = client.get(f"/upload?project_id={pid}").text
-    assert f'value="{lee}"' not in upload_page
+    assert f'value="{lee}"' not in client.get(f"/upload?project_id={pid}").text
     r = client.post("/upload", data={"project_id": pid, "writer_member_id": lee}, files={"file": ("a.txt", b"x")})
     assert r.status_code == 400
     client.post(f"/projects/{pid}/members/{lee}/rejoin")
@@ -138,3 +181,5 @@ def test_leader_name_from_stage1_is_moved_to_members(client):
     with SessionLocal() as db:
         p = db.query(Project).filter_by(name="옛 과제").one()
         assert [(m.name, m.role) for m in p.members] == [("옛책임", "leader")]
+        # 구성원 명부에도 옮겨져요
+        assert p.members[0].person is not None and p.members[0].person.name == "옛책임"

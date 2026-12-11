@@ -11,21 +11,35 @@
       <label>시작일<input type="date" name="start_date"></label>
       <label>종료일<input type="date" name="end_date"></label>
     </div>
-    <div class="plans">
-      <label>연구책임자 이름<input name="leader_name" required placeholder="예: 김연구"></label>
-      <label>연구책임자 이메일 (선택)<input type="email" name="leader_email" placeholder="예: kim@company.com"></label>
+    <div>
+      <div style="font-size: 14px; font-weight: 500; margin-bottom: 8px">참여자와 역할 <span class="hint">(연구책임자 1명 이상 필수)</span></div>
+      {% if people %}
+      <div class="table-wrap">
+      <table class="pick-table">
+        <thead><tr><th>이름</th><th>부서</th><th>이메일</th><th>역할</th></tr></thead>
+        <tbody>
+        {% for person in people %}
+          <tr>
+            <td><b>{{ person.name }}</b></td>
+            <td>{{ person.department or '-' }}</td>
+            <td class="muted">{{ person.email or '-' }}</td>
+            <td>
+              <select name="role_{{ person.id }}" aria-label="{{ person.name }} 역할">
+                <option value="">참여 안 함</option>
+                {% for key, label in ROLES.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}
+              </select>
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      </div>
+      <span class="hint">연구책임자: {{ ROLE_HELP.leader }} · 참여연구원: {{ ROLE_HELP.member }} · 열람자: {{ ROLE_HELP.viewer }}.
+        목록에 없는 사람은 <a href="/settings/people">설정 · 구성원</a>에서 먼저 등록해 주세요.</span>
+      {% else %}
+      <div class="box-warn">구성원 명부가 비어 있어요. <a href="/settings/people">설정 · 구성원</a>에서 회사 사람을 먼저 등록해 주세요.</div>
+      {% endif %}
     </div>
-    <div class="plans">
-      <label>참여연구원 (선택)
-        <textarea name="members_text" rows="4" placeholder="한 줄에 한 명&#10;이연구&#10;박연구, park@company.com"></textarea>
-        <span class="hint">{{ ROLE_HELP.member }}</span>
-      </label>
-      <label>열람자 (선택)
-        <textarea name="viewers_text" rows="4" placeholder="한 줄에 한 명&#10;최대표"></textarea>
-        <span class="hint">{{ ROLE_HELP.viewer }}</span>
-      </label>
-    </div>
-    <span class="hint">이메일은 나중에 로그인(5단계)을 붙일 때 초대 주소로 써요. 지금은 비워도 돼요. 참여자는 등록 뒤에도 추가·변경할 수 있어요.</span>
     <div><button class="btn" type="submit">등록</button></div>
   </form>
 </section>

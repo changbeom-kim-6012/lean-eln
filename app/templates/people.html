@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}구성원 명부 · Lean ELN{% endblock %}
+{% block content %}
+<h1>설정 · 구성원 명부</h1>
+{% if msg %}<div class="box-ok">{{ msg }}</div>{% endif %}
+{% if error %}<div class="box-warn">{{ error }}</div>{% endif %}
+<div class="box-info">회사 사람을 여기서 한 번만 등록하면, 프로젝트에서는 이 명부에서 골라 역할만 정하면 돼요.
+퇴사한 사람은 지우지 않고 "사용 중지"로 바꿔요. 과거 기록에는 이름이 그대로 남아요. (5단계에서 이 이메일로 로그인 계정을 만들어요.)</div>
+
+<section class="card">
+  <h2>구성원 추가</h2>
+  <form class="add-member" method="post" action="/settings/people">
+    <label>이름<input name="name" placeholder="예: 이연구"></label>
+    <label>이메일 (권장)<input type="email" name="email" placeholder="lee@company.com"></label>
+    <label>부서 (선택)<input name="department" placeholder="예: 연구소"></label>
+    <button class="btn" type="submit">추가</button>
+  </form>
+  <details style="margin-top: 14px">
+    <summary class="muted">여러 명 한꺼번에 추가</summary>
+    <form class="stack" method="post" action="/settings/people" style="margin-top: 10px">
+      <label>한 줄에 한 명: 이름, 이메일, 부서
+        <textarea name="bulk" rows="6" placeholder="이연구, lee@company.com, 연구소&#10;박연구, park@company.com, 연구소&#10;최대표, , 경영지원"></textarea>
+        <span class="hint">엑셀에서 이름·이메일·부서 칸을 복사해 붙여도 돼요. 같은 이메일이 이미 있으면 건너뛰어요.</span>
+      </label>
+      <div><button class="btn" type="submit">한꺼번에 추가</button></div>
+    </form>
+  </details>
+</section>
+
+<section class="card">
+  <h2>구성원 ({{ people | selectattr('active') | list | length }}명 사용 중)</h2>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>이름</th><th>이메일</th><th>부서</th><th>참여 프로젝트</th><th>상태</th><th></th></tr></thead>
+    <tbody>
+    {% for p in people %}
+      <tr class="{{ '' if p.active else 'muted' }}">
+        <td colspan="3">
+          <form method="post" action="/settings/people/{{ p.id }}/edit" class="person-edit">
+            <input name="name" value="{{ p.name }}" required aria-label="이름">
+            <input type="email" name="email" value="{{ p.email }}" placeholder="이메일" aria-label="이메일">
+            <input name="department" value="{{ p.department }}" placeholder="부서" aria-label="부서">
+            <button class="btn light small" type="submit">저장</button>
+          </form>
+        </td>
+        <td>
+          {% for m in p.memberships if m.active %}<a href="/projects/{{ m.project_id }}">{{ m.project.name }}</a> <span class="muted">({{ m.role_label }})</span>{% if not loop.last %}<br>{% endif %}{% else %}<span class="muted">-</span>{% endfor %}
+        </td>
+        <td>{% if p.active %}<span class="ok">사용 중</span>{% else %}사용 중지<br><span class="muted">{{ p.left_at | kst }}</span>{% endif %}</td>
+        <td>
+          {% if p.active %}
+          <form method="post" action="/settings/people/{{ p.id }}/deactivate" class="inline"
+                onsubmit="return confirm('{{ p.name }} 님을 사용 중지할까요? 참여 중인 프로젝트에서도 모두 참여 종료돼요. 이미 올린 기록은 남아요.')">
+            <button class="btn light small" type="submit">사용 중지</button>
+          </form>
+          {% else %}
+          <form method="post" action="/settings/people/{{ p.id }}/activate" class="inline">
+            <button class="btn light small" type="submit">다시 사용</button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+    {% else %}
+      <tr><td colspan="6" class="muted">아직 등록된 구성원이 없어요. 위에서 추가해 주세요.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+{% endblock %}

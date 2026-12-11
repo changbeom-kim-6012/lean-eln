@@ -1,6 +1,7 @@
 """데이터베이스 표(테이블) 정의.
 
 - Company: 고객 회사
+- Person: 회사 구성원 명부 (기업 관리자가 한 번 등록, 프로젝트에서는 골라 쓰기)
 - Project: 연구 과제
 - ProjectMember: 프로젝트 참여자와 역할 (연구책임자 / 참여연구원 / 열람자)
 - Record: 한 번 올린 기록 = 원본 파일 + PDF 묶음
@@ -26,6 +27,33 @@ class Company(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     projects: Mapped[list["Project"]] = relationship(back_populates="company")
+    people: Mapped[list["Person"]] = relationship(back_populates="company", order_by="Person.name")
+
+
+class Person(Base):
+    """회사 구성원. 퇴사해도 지우지 않고 '사용 중지'로 둡니다 (과거 기록에 이름이 남아야 해요).
+
+    5단계(로그인)에서 이 명부의 이메일로 계정을 만들 예정이에요.
+    """
+
+    __tablename__ = "people"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey("companies.id"), index=True)
+    name: Mapped[str] = mapped_column(String(100))
+    email: Mapped[str] = mapped_column(String(200), default="")
+    department: Mapped[str] = mapped_column(String(100), default="")
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    left_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    company: Mapped[Company] = relationship(back_populates="people")
+    memberships: Mapped[list["ProjectMember"]] = relationship(back_populates="person")
+
+    @property
+    def label(self) -> str:
+        """목록에 보일 이름: 이름 (부서)"""
+        return f"{self.name} ({self.department})" if self.department else self.name
 
 
 class Project(Base):
@@ -81,13 +109,15 @@ class ProjectMember(Base):
     """프로젝트 참여자. 사람은 같아도 프로젝트마다 역할이 다를 수 있어요.
 
     기록과 연결된 사람이 있을 수 있어서 지우지 않고 '참여 종료'로 표시합니다.
-    5단계(로그인)에서 이메일로 계정과 연결할 예정이에요.
+    사람은 구성원 명부(Person)에서 고릅니다.
     """
 
     __tablename__ = "project_members"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id"), index=True)
+    # 구성원 명부의 사람. 이름·이메일은 명부를 고칠 때 함께 맞춰집니다.
+    person_id: Mapped[int | None] = mapped_column(ForeignKey("people.id"), nullable=True, index=True)
     name: Mapped[str] = mapped_column(String(100))
     email: Mapped[str] = mapped_column(String(200), default="")
     role: Mapped[str] = mapped_column(String(20), default="member")  # leader / member / viewer
@@ -96,6 +126,11 @@ class ProjectMember(Base):
     left_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     project: Mapped[Project] = relationship(back_populates="members")
+    person: Mapped[Person | None] = relationship(back_populates="memberships")
+
+    @property
+    def department(self) -> str:
+        return self.person.department if self.person else ""
 
     @property
     def role_label(self) -> str:

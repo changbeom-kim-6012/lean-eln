@@ -4,6 +4,7 @@
   /                 홈 (최근 기록)
   /projects         프로젝트 목록과 새 프로젝트 등록
   /projects/{id}    프로젝트 상세 (기본 정보 수정, 참여자와 역할 관리)
+  /settings/people  설정 → 구성원 명부 (기업 관리자가 회사 사람을 등록)
   /upload           기록 올리기
   /records/{id}     기록 상세 (묶음, 지문, 시간 증명, 누락 검사)
   /archive          기록 보관함 (검색)
@@ -23,12 +24,12 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Upload
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import or_, select, text
+from sqlalchemy import inspect, or_, select, text
 from sqlalchemy.orm import Session, selectinload
 
 from . import config
 from .db import Base, SessionLocal, engine, get_db
-from .models import ROLE_HELP, ROLES, Company, Project, ProjectMember, Record, Timestamp, utcnow
+from .models import ROLE_HELP, ROLES, Company, Person, Project, ProjectMember, Record, Timestamp, utcnow
 from .services import bundle as bundle_service
 from .services.hashing import sha256_file
 
@@ -71,7 +72,7 @@ templates.env.globals["ROLE_HELP"] = ROLE_HELP
 
 
 def startup() -> None:
-    """서버가 켜질 때 한 번: 폴더와 표를 만들고, 회사가 없으면 하나 만듭니다."""
+    """서버가 켜질 때 한 번: 폴더와 표를 만들고, 예전 자료를 새 구조로 옮깁니다."""
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     # 서버 안의 일꾼(worker) 여러 개가 동시에 켜지면서 표를 동시에 만들다 부딪히지 않게,
     # PostgreSQL에서는 "자물쇠"를 잡은 일꾼 하나만 준비 작업을 하고 나머지는 기다립니다.
@@ -79,6 +80,7 @@ def startup() -> None:
         if conn.dialect.name == "postgresql":
             conn.execute(text("SELECT pg_advisory_xact_lock(7240611)"))
         Base.metadata.create_all(conn)
+        _add_missing_columns(conn)
         with Session(bind=conn) as db:
             # 지금은 회사가 하나뿐이에요. 없으면 하나 만듭니다.
             if db.scalar(select(Company).limit(1)) is None:
@@ -86,6 +88,15 @@ def startup() -> None:
                 db.flush()
             _move_old_leaders(db)
             db.flush()
+            _link_members_to_people(db)
+            db.flush()
+
+
+def _add_missing_columns(conn) -> None:
+    """이미 있는 표에 새 칸이 필요하면 덧붙입니다 (기존 자료는 그대로)."""
+    cols = {c["name"] for c in inspect(conn).get_columns("project_members")}
+    if "person_id" not in cols:
+        conn.execute(text("ALTER TABLE project_members ADD COLUMN person_id INTEGER REFERENCES people(id)"))
 
 
 def _move_old_leaders(db: Session) -> None:
@@ -95,6 +106,26 @@ def _move_old_leaders(db: Session) -> None:
     ).all()
     for p in projects_without_members:
         db.add(ProjectMember(project_id=p.id, name=p.leader_name, role="leader"))
+
+
+def _link_members_to_people(db: Session) -> None:
+    """명부와 연결 안 된 참여자를 구성원 명부로 옮깁니다.
+
+    같은 회사에서 이메일이 같으면(이메일이 없으면 이름이 같으면) 같은 사람으로 봅니다.
+    """
+    loose = db.scalars(
+        select(ProjectMember).where(ProjectMember.person_id.is_(None)).options(selectinload(ProjectMember.project))
+    ).all()
+    for m in loose:
+        company_id = m.project.company_id
+        stmt = select(Person).where(Person.company_id == company_id)
+        stmt = stmt.where(Person.email == m.email) if m.email else stmt.where(Person.name == m.name, Person.email == "")
+        person = db.scalar(stmt.limit(1))
+        if person is None:
+            person = Person(company_id=company_id, name=m.name, email=m.email)
+            db.add(person)
+            db.flush()
+        m.person_id = person.id
 
 
 def current_company(db: Session) -> Company:
@@ -125,7 +156,7 @@ def home(request: Request, db: Session = Depends(get_db)):
     )
 
 
-# ---------- 프로젝트 ----------
+# ---------- 설정 → 구성원 명부 ----------
 def _clean_email(email: str) -> str:
     email = email.strip()
     if email and ("@" not in email or " " in email or len(email) > 200):
@@ -133,30 +164,154 @@ def _clean_email(email: str) -> str:
     return email.lower()
 
 
-def _parse_people(text: str) -> list[tuple[str, str]]:
-    """여러 줄 입력을 (이름, 이메일) 목록으로 바꿉니다.
+def _people_back(msg: str = "", error: bool = False) -> RedirectResponse:
+    url = "/settings/people"
+    if msg:
+        url += f"?{'error' if error else 'msg'}={quote(msg)}"
+    return RedirectResponse(url, status_code=303)
 
-    한 줄에 한 명: "이연구" 또는 "이연구, lee@company.com"
-    """
-    people = []
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
+
+def _email_taken(db: Session, company_id: int, email: str, except_id: int | None = None) -> bool:
+    if not email:
+        return False
+    stmt = select(Person).where(Person.company_id == company_id, Person.email == email)
+    if except_id:
+        stmt = stmt.where(Person.id != except_id)
+    return db.scalar(stmt.limit(1)) is not None
+
+
+def _active_people(db: Session, company: Company) -> list[Person]:
+    return db.scalars(
+        select(Person).where(Person.company_id == company.id, Person.active.is_(True)).order_by(Person.name)
+    ).all()
+
+
+@app.get("/settings")
+def settings_home():
+    return RedirectResponse("/settings/people", status_code=303)
+
+
+@app.get("/settings/people")
+def people_page(request: Request, msg: str = "", error: str = "", db: Session = Depends(get_db)):
+    company = current_company(db)
+    people = db.scalars(
+        select(Person)
+        .where(Person.company_id == company.id)
+        .options(selectinload(Person.memberships).selectinload(ProjectMember.project))
+        .order_by(Person.active.desc(), Person.name)
+    ).all()
+    return render(request, "people.html", active="settings", people=people, msg=msg, error=error)
+
+
+@app.post("/settings/people")
+def add_people(
+    name: str = Form(""),
+    email: str = Form(""),
+    department: str = Form(""),
+    bulk: str = Form(""),
+    db: Session = Depends(get_db),
+):
+    """한 명 추가 또는 여러 줄 한꺼번에 추가 (한 줄에: 이름, 이메일, 부서)."""
+    company = current_company(db)
+    rows = []
+    if name.strip():
+        rows.append((name, email, department))
+    for line in bulk.splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if parts and parts[0]:
+            rows.append((parts[0], parts[1] if len(parts) > 1 else "", parts[2] if len(parts) > 2 else ""))
+    if not rows:
+        return _people_back("이름을 입력해 주세요.", error=True)
+    added, skipped = [], []
+    for n, e, d in rows:
+        try:
+            e = _clean_email(e)
+        except ValueError as err:
+            return _people_back(str(err), error=True)
+        if _email_taken(db, company.id, e) or (e and e in [x[1] for x in added]):
+            skipped.append(f"{n}({e})")
             continue
-        name, _, email = line.partition(",")
-        name = name.strip()
-        if not name:
-            continue
-        people.append((name[:100], _clean_email(email)))
-    return people
+        db.add(Person(company_id=company.id, name=n.strip()[:100], email=e, department=d.strip()[:100]))
+        added.append((n, e))
+    db.commit()
+    msg = f"{len(added)}명을 등록했어요."
+    if skipped:
+        msg += f" 이미 같은 이메일이 있어 건너뜀: {', '.join(skipped)}"
+    return _people_back(msg, error=not added)
 
 
+def _get_person(db: Session, person_id: int) -> Person:
+    person = db.scalar(
+        select(Person).where(Person.id == person_id).options(selectinload(Person.memberships))
+    )
+    if person is None or person.company_id != current_company(db).id:
+        raise HTTPException(404, "구성원을 찾을 수 없어요.")
+    return person
+
+
+@app.post("/settings/people/{person_id}/edit")
+def edit_person(
+    person_id: int,
+    name: str = Form(""),
+    email: str = Form(""),
+    department: str = Form(""),
+    db: Session = Depends(get_db),
+):
+    person = _get_person(db, person_id)
+    if not name.strip():
+        return _people_back("이름을 입력해 주세요.", error=True)
+    try:
+        email = _clean_email(email)
+    except ValueError as err:
+        return _people_back(str(err), error=True)
+    if _email_taken(db, person.company_id, email, except_id=person.id):
+        return _people_back(f"{email} 은(는) 다른 구성원이 쓰고 있어요.", error=True)
+    person.name, person.email, person.department = name.strip()[:100], email, department.strip()[:100]
+    # 프로젝트 참여자 목록의 이름·이메일도 함께 맞춥니다. (이미 올린 기록의 이름은 그대로 남아요.)
+    for m in person.memberships:
+        m.name, m.email = person.name, person.email
+    db.commit()
+    return _people_back(f"{person.name} 님 정보를 저장했어요.")
+
+
+@app.post("/settings/people/{person_id}/deactivate")
+def deactivate_person(person_id: int, db: Session = Depends(get_db)):
+    """퇴사 등: 사용 중지. 참여 중인 프로젝트도 모두 '참여 종료'가 됩니다."""
+    person = _get_person(db, person_id)
+    for m in person.memberships:
+        if m.active and m.role == "leader":
+            project = _get_project(db, m.project_id)
+            if len(project.leaders) <= 1:
+                return _people_back(
+                    f"{person.name} 님은 '{project.name}'의 유일한 연구책임자예요. "
+                    "그 프로젝트에서 다른 연구책임자를 먼저 지정해 주세요.", error=True)
+    now = utcnow()
+    for m in person.memberships:
+        if m.active:
+            m.active, m.left_at = False, now
+    person.active, person.left_at = False, now
+    db.commit()
+    return _people_back(f"{person.name} 님을 사용 중지했어요. 이미 올린 기록은 그대로 남아요.")
+
+
+@app.post("/settings/people/{person_id}/activate")
+def activate_person(person_id: int, db: Session = Depends(get_db)):
+    person = _get_person(db, person_id)
+    person.active, person.left_at = True, None
+    db.commit()
+    return _people_back(f"{person.name} 님을 다시 사용으로 바꿨어요. 프로젝트에는 다시 추가해 주세요.")
+
+
+# ---------- 프로젝트 ----------
 def _get_project(db: Session, project_id: int) -> Project:
     company = current_company(db)
     project = db.scalar(
         select(Project)
         .where(Project.id == project_id)
-        .options(selectinload(Project.members), selectinload(Project.records))
+        .options(
+            selectinload(Project.members).selectinload(ProjectMember.person),
+            selectinload(Project.records),
+        )
     )
     if project is None or project.company_id != company.id:
         raise HTTPException(404, "프로젝트를 찾을 수 없어요.")
@@ -177,6 +332,11 @@ def _parse_date(value: str) -> date | None:
         raise HTTPException(400, f"날짜 형식이 이상해요: {value}")
 
 
+def _add_membership(db: Session, project: Project, person: Person, role: str) -> None:
+    db.add(ProjectMember(project_id=project.id, person_id=person.id, name=person.name,
+                         email=person.email, role=role))
+
+
 @app.get("/projects")
 def projects(request: Request, error: str = "", db: Session = Depends(get_db)):
     company = current_company(db)
@@ -187,49 +347,41 @@ def projects(request: Request, error: str = "", db: Session = Depends(get_db)):
         .order_by(Project.id.desc())
     ).all()
     return render(
-        request, "projects.html", active="projects", projects=rows, today=date.today(), error=error
+        request, "projects.html", active="projects", projects=rows, today=date.today(),
+        error=error, people=_active_people(db, company),
     )
 
 
 @app.post("/projects")
-def create_project(
-    name: str = Form(...),
-    start_date: str = Form(""),
-    end_date: str = Form(""),
-    leader_name: str = Form(""),
-    leader_email: str = Form(""),
-    members_text: str = Form(""),
-    viewers_text: str = Form(""),
-    db: Session = Depends(get_db),
-):
-    name = name.strip()
-    leader_name = leader_name.strip()
+async def create_project(request: Request, db: Session = Depends(get_db)):
+    """새 프로젝트. 화면의 구성원 목록에서 사람마다 role_<번호> 로 역할이 넘어와요."""
+    form = await request.form()
+    name = str(form.get("name", "")).strip()
     if not name:
         raise HTTPException(400, "과제명을 입력해 주세요.")
-    if not leader_name:
-        raise HTTPException(400, "연구책임자 이름을 입력해 주세요.")
-    try:
-        leader_email = _clean_email(leader_email)
-        members = _parse_people(members_text)
-        viewers = _parse_people(viewers_text)
-    except ValueError as e:
-        return RedirectResponse(f"/projects?error={quote(str(e))}", status_code=303)
-
     company = current_company(db)
+    people = {p.id: p for p in _active_people(db, company)}
+    picks = []
+    for key, value in form.items():
+        if key.startswith("role_") and value in ROLES:
+            person = people.get(int(key[5:])) if key[5:].isdigit() else None
+            if person:
+                picks.append((person, value))
+    if not any(role == "leader" for _, role in picks):
+        return RedirectResponse(
+            f"/projects?error={quote('연구책임자를 1명 이상 골라 주세요.')}", status_code=303
+        )
     project = Project(
         company_id=company.id,
         name=name,
-        start_date=_parse_date(start_date),
-        end_date=_parse_date(end_date),
-        leader_name=leader_name,
+        start_date=_parse_date(str(form.get("start_date", ""))),
+        end_date=_parse_date(str(form.get("end_date", ""))),
+        leader_name=", ".join(p.name for p, r in picks if r == "leader")[:100],
     )
     db.add(project)
     db.flush()
-    db.add(ProjectMember(project_id=project.id, name=leader_name[:100], email=leader_email, role="leader"))
-    for person_name, email in members:
-        db.add(ProjectMember(project_id=project.id, name=person_name, email=email, role="member"))
-    for person_name, email in viewers:
-        db.add(ProjectMember(project_id=project.id, name=person_name, email=email, role="viewer"))
+    for person, role in picks:
+        _add_membership(db, project, person, role)
     db.commit()
     return RedirectResponse(f"/projects/{project.id}?msg={quote('프로젝트를 등록했어요.')}", status_code=303)
 
@@ -240,9 +392,11 @@ def project_detail(
 ):
     project = _get_project(db, project_id)
     ended = [m for m in project.members if not m.active]
+    in_project = {m.person_id for m in project.active_members}
+    candidates = [p for p in _active_people(db, current_company(db)) if p.id not in in_project]
     return render(
         request, "project.html", active="projects", project=project, ended=ended,
-        msg=msg, error=error,
+        candidates=candidates, msg=msg, error=error,
     )
 
 
@@ -267,26 +421,21 @@ def edit_project(
 @app.post("/projects/{project_id}/members")
 def add_member(
     project_id: int,
-    name: str = Form(""),
-    email: str = Form(""),
+    person_id: int | None = Form(None),
     role: str = Form("member"),
     db: Session = Depends(get_db),
 ):
     project = _get_project(db, project_id)
-    name = name.strip()
-    if not name:
-        return _back(project_id, "이름을 입력해 주세요.", error=True)
     if role not in ROLES:
         return _back(project_id, "역할을 골라 주세요.", error=True)
-    try:
-        email = _clean_email(email)
-    except ValueError as e:
-        return _back(project_id, str(e), error=True)
-    if email and any(m.email == email for m in project.active_members):
-        return _back(project_id, f"{email} 은(는) 이미 참여 중이에요.", error=True)
-    db.add(ProjectMember(project_id=project.id, name=name[:100], email=email, role=role))
+    person = db.get(Person, person_id) if person_id else None
+    if person is None or person.company_id != project.company_id or not person.active:
+        return _back(project_id, "구성원 명부에서 사람을 골라 주세요.", error=True)
+    if any(m.person_id == person.id for m in project.active_members):
+        return _back(project_id, f"{person.name} 님은 이미 참여 중이에요.", error=True)
+    _add_membership(db, project, person, role)
     db.commit()
-    return _back(project_id, f"{name} 님을 {ROLES[role]}(으)로 추가했어요.")
+    return _back(project_id, f"{person.name} 님을 {ROLES[role]}(으)로 추가했어요.")
 
 
 def _get_member(project: Project, member_id: int) -> ProjectMember:
@@ -329,8 +478,10 @@ def member_leave(project_id: int, member_id: int, db: Session = Depends(get_db))
 def member_rejoin(project_id: int, member_id: int, db: Session = Depends(get_db)):
     project = _get_project(db, project_id)
     member = _get_member(project, member_id)
-    if member.email and any(m.email == member.email for m in project.active_members):
-        return _back(project_id, f"{member.email} 은(는) 이미 참여 중이에요.", error=True)
+    if member.person and not member.person.active:
+        return _back(project_id, f"{member.name} 님은 구성원 명부에서 사용 중지 상태예요. 설정에서 먼저 다시 사용으로 바꿔 주세요.", error=True)
+    if any(m.person_id == member.person_id for m in project.active_members):
+        return _back(project_id, f"{member.name} 님은 이미 참여 중이에요.", error=True)
     member.active = True
     member.left_at = None
     db.commit()

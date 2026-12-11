@@ -17,7 +17,7 @@
     <span class="soon">서명함 (3단계 예정)</span>
     <a href="/archive" class="{{ 'active' if active == 'archive' }}">기록 보관함</a>
     <a href="/verify" class="{{ 'active' if active == 'verify' }}">파일 검증</a>
-    <span class="soon">설정 (준비 중)</span>
+    <a href="/settings/people" class="{{ 'active' if active == 'settings' }}">설정 · 구성원</a>
   </nav>
   <main class="main">
     {% block content %}{% endblock %}

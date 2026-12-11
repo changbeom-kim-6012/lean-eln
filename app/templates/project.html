@@ -15,11 +15,12 @@
   <h2>참여자 ({{ project.active_members | length }}명)</h2>
   <div class="table-wrap">
   <table>
-    <thead><tr><th>이름</th><th>이메일</th><th>역할</th><th>할 수 있는 일</th><th></th></tr></thead>
+    <thead><tr><th>이름</th><th>부서</th><th>이메일</th><th>역할</th><th>할 수 있는 일</th><th></th></tr></thead>
     <tbody>
     {% for m in project.active_members %}
       <tr>
         <td><b>{{ m.name }}</b></td>
+        <td>{{ m.department or '-' }}</td>
         <td>{{ m.email or '-' }}</td>
         <td>
           <form method="post" action="/projects/{{ project.id }}/members/{{ m.id }}/role" class="inline">
@@ -43,9 +44,13 @@
   </div>
 
   <h2 style="margin-top: 20px">참여자 추가</h2>
-  <form class="add-member" method="post" action="/projects/{{ project.id }}/members">
-    <label>이름<input name="name" required placeholder="예: 정연구"></label>
-    <label>이메일 (선택)<input type="email" name="email" placeholder="jung@company.com"></label>
+  {% if candidates %}
+  <form class="add-member add-member-2" method="post" action="/projects/{{ project.id }}/members">
+    <label>구성원
+      <select name="person_id" required>
+        {% for p in candidates %}<option value="{{ p.id }}">{{ p.label }}{{ ' · ' ~ p.email if p.email }}</option>{% endfor %}
+      </select>
+    </label>
     <label>역할
       <select name="role">
         {% for key, label in ROLES.items() %}<option value="{{ key }}" {{ 'selected' if key == 'member' }}>{{ label }}</option>{% endfor %}
@@ -53,6 +58,10 @@
     </label>
     <button class="btn" type="submit">추가</button>
   </form>
+  {% else %}
+  <p class="muted">명부의 모든 구성원이 이미 참여 중이에요.</p>
+  {% endif %}
+  <p class="hint">목록에 없는 사람은 <a href="/settings/people">설정 · 구성원</a>에서 먼저 등록해 주세요.</p>
   <p class="hint">연구책임자는 최소 1명 있어야 해요. 사람을 지우지 않고 "참여 종료"로 두는 이유는, 그 사람이 올린 기록이 30년간 남아야 하기 때문이에요.</p>
 
   {% if ended %}
