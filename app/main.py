@@ -5,6 +5,8 @@
   /projects         프로젝트 목록과 새 프로젝트 등록
   /projects/{id}    프로젝트 상세 (기본 정보 수정, 참여자와 역할 관리)
   /settings/people  설정 → 구성원 명부 (기업 관리자가 회사 사람을 등록)
+  /inbox            서명함 (내가 서명할 기록, 점검할 기록)
+  /archive/export.xlsx  기록 목록 엑셀로 받기
   /upload           기록 올리기
   /records/{id}     기록 상세 (묶음, 지문, 시간 증명, 누락 검사)
   /archive          기록 보관함 (검색)
@@ -29,8 +31,13 @@ from sqlalchemy.orm import Session, selectinload
 
 from . import config
 from .db import Base, SessionLocal, engine, get_db
-from .models import ROLE_HELP, ROLES, Company, Person, Project, ProjectMember, Record, Timestamp, utcnow
+from .models import (
+    ROLE_HELP, ROLES, SIGN_KIND, SIGN_STATUS, Company, Person, Project, ProjectMember, Record,
+    Signature, Timestamp, utcnow,
+)
 from .services import bundle as bundle_service
+from .services import excel, signing
+from .services.timestamp import request_all as _request_all_timestamps
 from .services.hashing import sha256_file
 
 APP_DIR = Path(__file__).parent
@@ -69,6 +76,11 @@ templates.env.filters["kst"] = kst
 templates.env.globals["PDF_SOURCE_LABEL"] = PDF_SOURCE_LABEL
 templates.env.globals["ROLES"] = ROLES
 templates.env.globals["ROLE_HELP"] = ROLE_HELP
+templates.env.globals["SIGN_STATUS"] = SIGN_STATUS
+templates.env.globals["SIGN_KIND"] = SIGN_KIND
+
+# 서명에 시간 증명을 받는 함수 (시험할 때 가짜로 바꿔 끼울 수 있게 따로 둠)
+sign_timestamps = _request_all_timestamps
 
 
 def startup() -> None:
@@ -90,13 +102,35 @@ def startup() -> None:
             db.flush()
             _link_members_to_people(db)
             db.flush()
+            _link_records_to_writers(db)
+            db.flush()
 
 
 def _add_missing_columns(conn) -> None:
     """이미 있는 표에 새 칸이 필요하면 덧붙입니다 (기존 자료는 그대로)."""
-    cols = {c["name"] for c in inspect(conn).get_columns("project_members")}
+    insp = inspect(conn)
+    cols = {c["name"] for c in insp.get_columns("project_members")}
     if "person_id" not in cols:
         conn.execute(text("ALTER TABLE project_members ADD COLUMN person_id INTEGER REFERENCES people(id)"))
+    cols = {c["name"] for c in insp.get_columns("records")}
+    if "writer_member_id" not in cols:
+        conn.execute(text("ALTER TABLE records ADD COLUMN writer_member_id INTEGER REFERENCES project_members(id)"))
+
+
+def _link_records_to_writers(db: Session) -> None:
+    """예전 기록(기록자 이름만 있음)을 같은 프로젝트의 같은 이름 참여자와 연결합니다."""
+    loose = db.scalars(
+        select(Record).where(Record.writer_member_id.is_(None), Record.writer_name != "")
+    ).all()
+    for r in loose:
+        member = db.scalar(
+            select(ProjectMember)
+            .where(ProjectMember.project_id == r.project_id, ProjectMember.name == r.writer_name)
+            .order_by(ProjectMember.active.desc(), ProjectMember.id)
+            .limit(1)
+        )
+        if member:
+            r.writer_member_id = member.id
 
 
 def _move_old_leaders(db: Session) -> None:
@@ -145,14 +179,22 @@ def home(request: Request, db: Session = Depends(get_db)):
         select(Record)
         .join(Project)
         .where(Project.company_id == company.id)
-        .options(selectinload(Record.project), selectinload(Record.timestamps))
+        .options(selectinload(Record.project), selectinload(Record.timestamps),
+                 selectinload(Record.signatures))
         .order_by(Record.id.desc())
         .limit(10)
     ).all()
     project_count = len(company.projects)
+    pending = db.scalars(
+        select(Record)
+        .join(Project)
+        .where(Project.company_id == company.id)
+        .options(selectinload(Record.signatures))
+    ).all()
+    pending_count = sum(1 for r in pending if r.sign_status != "done")
     return render(
         request, "home.html", active="home", company=company, recent=recent,
-        project_count=project_count,
+        project_count=project_count, pending_count=pending_count,
     )
 
 
@@ -519,6 +561,7 @@ def upload(
     writer_member_id: int | None = Form(None),
     memo: str = Form(""),
     plan: str = Form("free"),
+    sign_now: str = Form(""),
     file: UploadFile = File(...),
     user_pdf: UploadFile | None = File(None),
     db: Session = Depends(get_db),
@@ -558,6 +601,7 @@ def upload(
 
     record = Record(
         project_id=project.id,
+        writer_member_id=writer.id,
         writer_name=writer_name,
         memo=memo.strip(),
         plan=plan,
@@ -586,6 +630,10 @@ def upload(
                 error=t.error,
             )
         )
+    db.flush()
+    if sign_now:
+        # 올리면서 바로 기록자 서명
+        _add_signature(db, record, project, writer, "write", comment="")
     db.commit()
     return RedirectResponse(f"/records/{record.id}?new=1", status_code=303)
 
@@ -596,7 +644,12 @@ def _get_record(db: Session, record_id: int) -> Record:
     record = db.scalar(
         select(Record)
         .where(Record.id == record_id)
-        .options(selectinload(Record.project), selectinload(Record.timestamps))
+        .options(
+            selectinload(Record.project).selectinload(Project.members).selectinload(ProjectMember.person),
+            selectinload(Record.timestamps),
+            selectinload(Record.signatures),
+            selectinload(Record.writer_member),
+        )
     )
     if record is None or record.project.company_id != company.id:
         raise HTTPException(404, "기록을 찾을 수 없어요.")
@@ -604,11 +657,16 @@ def _get_record(db: Session, record_id: int) -> Record:
 
 
 @app.get("/records/{record_id}")
-def record_detail(record_id: int, request: Request, new: int = 0, db: Session = Depends(get_db)):
+def record_detail(
+    record_id: int, request: Request, new: int = 0, msg: str = "", error: str = "",
+    db: Session = Depends(get_db),
+):
     record = _get_record(db, record_id)
     return render(
         request, "record.html", active="archive", record=record, is_new=bool(new),
-        warn_ratio=config.TEXT_MISSING_WARN_RATIO,
+        warn_ratio=config.TEXT_MISSING_WARN_RATIO, msg=msg, error=error,
+        can_write=eligible_signers(record, "write"),
+        can_review=eligible_signers(record, "review"),
     )
 
 
@@ -663,6 +721,17 @@ def download_proof(record_id: int, db: Session = Depends(get_db)):
             if t.status == "granted" and t.token_file:
                 z.write(folder / t.token_file, t.token_file)
                 lines.append(f"{t.token_file}: {t.tsa_url} / {kst(t.gen_time)} (한국 시간)")
+        if record.signatures:
+            lines += ["", "서명:", "  sig_N.json       : 누가, 어떤 역할로, 어떤 묶음 지문에 서명했는지",
+                      "  sig_N_tsa_M.tsr  : 위 서명 파일의 지문에 찍힌 시간 증명서", ""]
+        for sig in record.signatures:
+            if sig.payload_file and (folder / sig.payload_file).exists():
+                z.write(folder / sig.payload_file, sig.payload_file)
+            lines.append(f"{sig.payload_file}: {SIGN_KIND[sig.kind]} · {sig.signer_name} · {kst(sig.signed_at)}"
+                         f" · 지문 {sig.payload_sha256}")
+            for t in sig.timestamp_results:
+                if t.get("ok") and t.get("file") and (folder / t["file"]).exists():
+                    z.write(folder / t["file"], t["file"])
         z.writestr("README.txt", "\n".join(lines))
     buf.seek(0)
     return StreamingResponse(
@@ -672,17 +741,132 @@ def download_proof(record_id: int, db: Session = Depends(get_db)):
     )
 
 
-# ---------- 기록 보관함 ----------
-@app.get("/archive")
-def archive(
-    request: Request, q: str = "", project_id: int | None = None, db: Session = Depends(get_db)
+# ---------- 서명 ----------
+def eligible_signers(record: Record, kind: str) -> list[ProjectMember]:
+    """이 기록에 지금 서명할 수 있는 사람 목록.
+
+    기록자 서명: 기록을 올린 사람 (예전 기록이라 연결이 없으면 연구책임자·참여연구원 누구나)
+    점검 서명: 기록자 서명이 끝난 뒤, 연구책임자. 본인 기록은 다른 연구책임자가 점검해요.
+              (연구책임자가 본인 한 명뿐이면 본인 점검을 허용하고 "본인 점검"으로 표시해요.)
+    """
+    project = record.project
+    if kind == "write":
+        if record.write_signature:
+            return []
+        wm = record.writer_member
+        if wm is not None:
+            return [wm] if wm.active else []
+        return project.writers
+    if kind == "review":
+        if record.write_signature is None or record.review_signature:
+            return []
+        leaders = project.leaders
+        writer_person = record.writer_member.person_id if record.writer_member else None
+        others = [m for m in leaders if writer_person is None or m.person_id != writer_person]
+        return others or leaders
+    return []
+
+
+def _add_signature(db: Session, record: Record, project: Project, member: ProjectMember,
+                   kind: str, comment: str) -> Signature:
+    writer_person = record.writer_member.person_id if record.writer_member else None
+    sig = Signature(
+        record_id=record.id, kind=kind, member_id=member.id, person_id=member.person_id,
+        signer_name=member.name, signer_email=member.email, signer_role=member.role,
+        self_review=(kind == "review" and writer_person is not None and member.person_id == writer_person),
+        comment=comment.strip()[:1000], signed_at=utcnow(),
+    )
+    db.add(sig)
+    db.flush()
+    payload = {
+        "signature_id": sig.id,
+        "kind": kind,
+        "record": {"id": record.id, "bundle_sha256": record.bundle_sha256,
+                   "original_name": record.original_name, "original_sha256": record.original_sha256},
+        "project": {"id": project.id, "name": project.name},
+        "signer": {"name": member.name, "email": member.email, "role": ROLES.get(member.role, member.role)},
+        "self_review": sig.self_review,
+        "comment": sig.comment,
+        "signed_at": sig.signed_at.isoformat(),
+    }
+    sig.payload_file, sig.payload_sha256, sig.timestamps_json = signing.create_signature_files(
+        Path(record.storage_dir), sig.id, payload, get_timestamps=sign_timestamps
+    )
+    return sig
+
+
+@app.post("/records/{record_id}/sign")
+def sign_record(
+    record_id: int,
+    kind: str = Form(...),
+    member_id: int = Form(...),
+    confirm_name: str = Form(""),
+    comment: str = Form(""),
+    db: Session = Depends(get_db),
 ):
+    record = _get_record(db, record_id)
+    back = f"/records/{record_id}"
+    if kind not in SIGN_KIND:
+        raise HTTPException(400, "서명 종류가 이상해요.")
+    member = next((m for m in eligible_signers(record, kind) if m.id == member_id), None)
+    if member is None:
+        msg = "지금 이 사람은 이 서명을 할 수 없어요."
+        return RedirectResponse(f"{back}?error={quote(msg)}", status_code=303)
+    if confirm_name.replace(" ", "") != member.name.replace(" ", ""):
+        msg = f"서명 확인을 위해 본인 이름({member.name})을 정확히 입력해 주세요."
+        return RedirectResponse(f"{back}?error={quote(msg)}", status_code=303)
+    _add_signature(db, record, record.project, member, kind, comment)
+    db.commit()
+    msg = f"{member.name} 님의 {SIGN_KIND[kind]}을 남겼어요."
+    return RedirectResponse(f"{back}?msg={quote(msg)}", status_code=303)
+
+
+@app.get("/inbox")
+def inbox(request: Request, person_id: int | None = None, db: Session = Depends(get_db)):
+    """서명함. 로그인(5단계) 전이라 '누구로 볼지'를 고르고, 브라우저에 기억해 둬요."""
     company = current_company(db)
+    people = _active_people(db, company)
+    if person_id is None:
+        cookie = request.cookies.get("eln_as", "")
+        person_id = int(cookie) if cookie.isdigit() else None
+    me = next((p for p in people if p.id == person_id), None)
+    to_write, to_review, done = [], [], []
+    if me:
+        records = db.scalars(
+            select(Record)
+            .join(Project)
+            .where(Project.company_id == company.id)
+            .options(
+                selectinload(Record.project).selectinload(Project.members),
+                selectinload(Record.signatures),
+                selectinload(Record.writer_member),
+                selectinload(Record.timestamps),
+            )
+            .order_by(Record.id.desc())
+        ).all()
+        for r in records:
+            if any(m.person_id == me.id for m in eligible_signers(r, "write")):
+                to_write.append(r)
+            elif any(m.person_id == me.id for m in eligible_signers(r, "review")):
+                to_review.append(r)
+            elif any(sig.person_id == me.id for sig in r.signatures):
+                done.append(r)
+    resp = render(request, "inbox.html", active="inbox", people=people, me=me,
+                  to_write=to_write, to_review=to_review, done=done[:50])
+    if me:
+        resp.set_cookie("eln_as", str(me.id), max_age=60 * 60 * 24 * 365, samesite="lax")
+    return resp
+
+
+# ---------- 기록 보관함 ----------
+def _archive_records(db: Session, company: Company, q: str, project_id: int | None,
+                     status: str = "", limit: int | None = 500) -> list[Record]:
     stmt = (
         select(Record)
         .join(Project)
         .where(Project.company_id == company.id)
-        .options(selectinload(Record.project), selectinload(Record.timestamps))
+        .options(selectinload(Record.project), selectinload(Record.timestamps),
+                 selectinload(Record.signatures))
         .order_by(Record.id.desc())
     )
     if project_id:
@@ -692,13 +876,44 @@ def archive(
         stmt = stmt.where(
             or_(Record.original_name.ilike(like), Record.memo.ilike(like), Record.writer_name.ilike(like))
         )
-    rows = db.scalars(stmt.limit(500)).all()
+    if limit:
+        stmt = stmt.limit(limit)
+    rows = db.scalars(stmt).all()
+    if status in SIGN_STATUS:
+        rows = [r for r in rows if r.sign_status == status]
+    return rows
+
+
+@app.get("/archive")
+def archive(
+    request: Request, q: str = "", project_id: int | None = None, status: str = "",
+    db: Session = Depends(get_db),
+):
+    company = current_company(db)
+    rows = _archive_records(db, company, q, project_id, status)
     project_rows = db.scalars(
         select(Project).where(Project.company_id == company.id).order_by(Project.id.desc())
     ).all()
     return render(
         request, "archive.html", active="archive", records=rows, projects=project_rows,
-        q=q, project_id=project_id,
+        q=q, project_id=project_id, status=status,
+    )
+
+
+@app.get("/archive/export.xlsx")
+def archive_export(
+    q: str = "", project_id: int | None = None, status: str = "", db: Session = Depends(get_db)
+):
+    """보관함에서 보고 있는 목록을 그대로 엑셀 파일로 내려줍니다 (개수 제한 없음)."""
+    company = current_company(db)
+    rows = _archive_records(db, company, q, project_id, status, limit=None)
+    data = excel.records_workbook(rows, company.name, kst)
+    stamp = kst(utcnow())[:10].replace("-", "")
+    filename = quote(f"LeanELN_기록목록_{stamp}.xlsx")
+    return StreamingResponse(
+        io.BytesIO(data),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
     )
 
 

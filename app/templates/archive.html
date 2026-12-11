@@ -10,9 +10,17 @@
       {% for p in projects %}<option value="{{ p.id }}" {{ 'selected' if project_id == p.id }}>{{ p.name }}</option>{% endfor %}
     </select>
   </label>
+  <label style="flex: 1 1 160px">서명 상태
+    <select name="status">
+      <option value="">전체</option>
+      {% for key, label in SIGN_STATUS.items() %}<option value="{{ key }}" {{ 'selected' if status == key }}>{{ label }}</option>{% endfor %}
+    </select>
+  </label>
   <label style="flex: 2 1 260px">검색<input name="q" value="{{ q }}" placeholder="파일명, 메모, 기록자"></label>
   <button class="btn" type="submit">찾기</button>
+  <a class="btn light" href="/archive/export.xlsx?q={{ q | urlencode }}&project_id={{ project_id or '' }}&status={{ status }}">엑셀로 받기</a>
 </form>
+<div class="hint">엑셀로 받기: 지금 화면의 조건(프로젝트·서명 상태·검색어)에 맞는 기록 전체를 받아요. 조건을 비우면 회사의 모든 기록이에요.</div>
 <section class="card">
   {% include "_records_table.html" %}
 </section>

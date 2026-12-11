@@ -1,7 +1,7 @@
 {# 기록 목록 표 (홈과 보관함에서 같이 씀) #}
 <div class="table-wrap">
 <table>
-  <thead><tr><th>올린 시각</th><th>프로젝트</th><th>파일</th><th>기록자</th><th>구분</th><th>시간 증명</th><th>누락 검사</th></tr></thead>
+  <thead><tr><th>올린 시각</th><th>프로젝트</th><th>파일</th><th>기록자</th><th>구분</th><th>시간 증명</th><th>누락 검사</th><th>서명</th></tr></thead>
   <tbody>
   {% for r in records %}
     <tr>
@@ -16,9 +16,10 @@
         {% elif r.text_check == 'ok' %}<span class="ok">정상</span>
         {% else %}<span class="muted">해당 없음</span>{% endif %}
       </td>
+      <td>{% if r.sign_status == 'done' %}<span class="ok">완료</span>{% else %}<span class="warn">{{ SIGN_STATUS[r.sign_status] }}</span>{% endif %}</td>
     </tr>
   {% else %}
-    <tr><td colspan="7" class="muted">아직 기록이 없어요.</td></tr>
+    <tr><td colspan="8" class="muted">아직 기록이 없어요.</td></tr>
   {% endfor %}
   </tbody>
 </table>

@@ -10,8 +10,52 @@
 </div>
 
 {% if is_new %}
-<div class="box-ok"><b>기록이 저장됐어요.</b> 원본과 보기용 PDF를 한 묶음으로 보관하고, 묶음에 시간 증명을 받았어요. (서명 기능은 3단계에서 추가돼요.)</div>
+<div class="box-ok"><b>기록이 저장됐어요.</b> 원본과 보기용 PDF를 한 묶음으로 보관하고, 묶음에 시간 증명을 받았어요. </div>
 {% endif %}
+
+{% if msg %}<div class="box-ok">{{ msg }}</div>{% endif %}
+{% if error %}<div class="box-warn">{{ error }}</div>{% endif %}
+
+<section class="card">
+  <div class="row"><h2 style="margin: 0">서명</h2>
+    {% if record.sign_status == 'done' %}<span class="ok">서명 완료</span>{% else %}<span class="warn">{{ SIGN_STATUS[record.sign_status] }}</span>{% endif %}</div>
+  <div class="table-wrap" style="margin-top: 12px">
+  <table>
+    <thead><tr><th>구분</th><th>서명한 사람</th><th>서명 시각 (한국 시간)</th><th>서명 시간 증명</th><th>의견</th></tr></thead>
+    <tbody>
+    {% for kind in ['write', 'review'] %}
+      {% set sig = record.write_signature if kind == 'write' else record.review_signature %}
+      <tr>
+        <td>{{ SIGN_KIND[kind] }}</td>
+        {% if sig %}
+        <td><b>{{ sig.signer_name }}</b> <span class="muted">({{ ROLES.get(sig.signer_role, sig.signer_role) }}{{ ' · 본인 점검' if sig.self_review }})</span></td>
+        <td>{{ sig.signed_at | kst }}</td>
+        <td>{% if sig.timestamp_ok_count %}<span class="ok">{{ sig.timestamp_ok_count }}곳 확인</span>{% else %}<span class="warn">받지 못함</span>{% endif %}</td>
+        <td>{{ sig.comment or '-' }}</td>
+        {% else %}
+        <td colspan="4" class="muted">{{ '아직 서명 전' if kind == 'write' or record.write_signature else '기록자 서명 뒤에 할 수 있어요' }}</td>
+        {% endif %}
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+
+  {% for kind, signers in [('write', can_write), ('review', can_review)] if signers %}
+  <form class="sign-form" method="post" action="/records/{{ record.id }}/sign">
+    <input type="hidden" name="kind" value="{{ kind }}">
+    <div class="sign-title">{{ SIGN_KIND[kind] }} 하기</div>
+    <label>서명할 사람
+      <select name="member_id">{% for m in signers %}<option value="{{ m.id }}">{{ m.name }} ({{ m.role_label }})</option>{% endfor %}</select>
+    </label>
+    <label>본인 이름 입력 (서명 확인)<input name="confirm_name" required placeholder="이름을 그대로 입력"></label>
+    {% if kind == 'review' %}<label>점검 의견 (선택)<input name="comment" placeholder="예: 실험 조건 기재 확인"></label>{% endif %}
+    <button class="btn" type="submit">서명</button>
+  </form>
+  {% endfor %}
+  <p class="hint">서명은 고치거나 지울 수 없어요. 서명할 때마다 "누가, 언제, 어떤 묶음 지문에" 서명했는지 파일로 남기고 그 파일에도 시간 증명을 받아요 (증명 파일 받기에 함께 들어가요).
+  {% if can_review and can_review[0].person_id == (record.writer_member.person_id if record.writer_member else none) %}<br><span class="warn">이 프로젝트의 연구책임자가 기록자 본인뿐이라 "본인 점검"으로 표시돼요. 다른 연구책임자를 지정하면 그 사람이 점검해요.</span>{% endif %}</p>
+</section>
 
 {% if record.text_check == 'warning' %}
 <div class="box-warn"><b>변환본에 빠진 내용이 있을 수 있어요.</b> 원본 글자의 약 {{ (record.text_missing_ratio * 100) | round(1) }}%가 PDF에서 보이지 않아요. 한글 프로그램에서 "PDF로 저장"한 파일을 함께 올려 다시 기록해 주세요. 원본 파일은 안전하게 보관되어 있어요.</div>

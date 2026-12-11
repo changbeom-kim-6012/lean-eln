@@ -5,6 +5,7 @@
   <h1>{{ project.name }}</h1>
   <div class="row">
     <a class="btn light" href="/archive?project_id={{ project.id }}">기록 {{ project.records | length }}건 보기</a>
+    <a class="btn light" href="/archive/export.xlsx?project_id={{ project.id }}">기록 목록 엑셀</a>
     <a class="btn" href="/upload?project_id={{ project.id }}">이 프로젝트에 기록 올리기</a>
   </div>
 </div>

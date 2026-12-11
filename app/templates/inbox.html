@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}서명함 · Lean ELN{% endblock %}
+{% block content %}
+<h1>서명함</h1>
+<form class="card" method="get" action="/inbox" style="display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end">
+  <label style="flex: 1 1 260px">누구의 서명함을 볼까요?
+    <select name="person_id" onchange="this.form.submit()">
+      <option value="">사람을 고르세요</option>
+      {% for p in people %}<option value="{{ p.id }}" {{ 'selected' if me and me.id == p.id }}>{{ p.label }}</option>{% endfor %}
+    </select>
+  </label>
+  <noscript><button class="btn" type="submit">보기</button></noscript>
+  <span class="hint" style="flex: 2 1 260px">로그인(5단계)이 생기면 자동으로 본인 서명함이 열려요. 지금은 고른 사람을 이 브라우저가 기억해요.</span>
+</form>
+
+{% if me %}
+{% for title, rows, hint in [
+  ('내가 서명할 기록 (기록자 서명)', to_write, '내가 올린 기록이에요. 내용을 확인하고 서명해 주세요.'),
+  ('내가 점검할 기록 (연구책임자 점검 서명)', to_review, '기록자 서명이 끝난 기록이에요. 내용을 확인하고 점검 서명해 주세요.'),
+  ('내가 서명한 기록 (최근 50건)', done, '')] %}
+<section class="card">
+  <h2>{{ title }} <span class="{{ 'warn' if rows and not loop.last else 'muted' }}">{{ rows | length }}건</span></h2>
+  {% if hint %}<div class="hint" style="margin-bottom: 8px">{{ hint }}</div>{% endif %}
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>올린 시각</th><th>프로젝트</th><th>파일</th><th>기록자</th><th>메모</th><th>상태</th></tr></thead>
+    <tbody>
+    {% for r in rows %}
+      <tr>
+        <td>{{ r.created_at | kst }}</td>
+        <td>{{ r.project.name }}</td>
+        <td><a href="/records/{{ r.id }}">{{ r.original_name }}</a></td>
+        <td>{{ r.writer_name or '-' }}</td>
+        <td>{{ r.memo or '-' }}</td>
+        <td>{% if r.sign_status == 'done' %}<span class="ok">완료</span>{% else %}{{ SIGN_STATUS[r.sign_status] }}{% endif %}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="6" class="muted">없어요.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+{% endfor %}
+{% endif %}
+{% endblock %}

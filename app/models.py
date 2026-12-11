@@ -6,6 +6,7 @@
 - ProjectMember: 프로젝트 참여자와 역할 (연구책임자 / 참여연구원 / 열람자)
 - Record: 한 번 올린 기록 = 원본 파일 + PDF 묶음
 - Timestamp: 기록 묶음에 찍힌 시간 증명 (타임스탬프 서버 1곳당 1개)
+- Signature: 기록자 서명 / 연구책임자 점검 서명 (서명에도 시간 증명을 받아요)
 """
 from datetime import date, datetime, timezone
 
@@ -144,6 +145,10 @@ class Record(Base):
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id"))
     # 올린 사람 이름 (참여자 목록에서 고른 사람). 이름이 나중에 바뀌어도 기록 당시 이름이 남아요.
     writer_name: Mapped[str] = mapped_column(String(100), default="")
+    # 올린 사람 (프로젝트 참여자). 기록자 서명은 이 사람만 할 수 있어요.
+    writer_member_id: Mapped[int | None] = mapped_column(
+        ForeignKey("project_members.id"), nullable=True, index=True
+    )
     memo: Mapped[str] = mapped_column(Text, default="")
     plan: Mapped[str] = mapped_column(String(10), default="free")  # free / paid
 
@@ -170,10 +175,76 @@ class Record(Base):
     timestamps: Mapped[list["Timestamp"]] = relationship(
         back_populates="record", order_by="Timestamp.id"
     )
+    writer_member: Mapped["ProjectMember | None"] = relationship()
+    signatures: Mapped[list["Signature"]] = relationship(
+        back_populates="record", order_by="Signature.id"
+    )
 
     @property
     def timestamp_ok_count(self) -> int:
         return sum(1 for t in self.timestamps if t.status == "granted")
+
+    @property
+    def write_signature(self) -> "Signature | None":
+        return next((s for s in self.signatures if s.kind == "write"), None)
+
+    @property
+    def review_signature(self) -> "Signature | None":
+        return next((s for s in self.signatures if s.kind == "review"), None)
+
+    @property
+    def sign_status(self) -> str:
+        """write_pending: 기록자 서명 대기 / review_pending: 점검 대기 / done: 완료"""
+        if self.write_signature is None:
+            return "write_pending"
+        if self.review_signature is None:
+            return "review_pending"
+        return "done"
+
+
+SIGN_STATUS = {
+    "write_pending": "기록자 서명 대기",
+    "review_pending": "점검 대기",
+    "done": "서명 완료",
+}
+SIGN_KIND = {"write": "기록자 서명", "review": "점검 서명"}
+
+
+class Signature(Base):
+    """서명 한 건. 무엇에(묶음 지문), 누가, 언제 서명했는지를 sig_N.json 으로 남기고
+    그 파일의 지문에 시간 증명을 받아요. 서명은 고치거나 지울 수 없어요.
+    """
+
+    __tablename__ = "signatures"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    record_id: Mapped[int] = mapped_column(ForeignKey("records.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(10))  # write / review
+    member_id: Mapped[int | None] = mapped_column(ForeignKey("project_members.id"), nullable=True)
+    person_id: Mapped[int | None] = mapped_column(ForeignKey("people.id"), nullable=True, index=True)
+    # 서명 당시의 이름·이메일·역할 (나중에 명부가 바뀌어도 그대로)
+    signer_name: Mapped[str] = mapped_column(String(100))
+    signer_email: Mapped[str] = mapped_column(String(200), default="")
+    signer_role: Mapped[str] = mapped_column(String(20), default="")
+    self_review: Mapped[bool] = mapped_column(Boolean, default=False)  # 본인 기록을 본인이 점검
+    comment: Mapped[str] = mapped_column(Text, default="")
+    signed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    payload_file: Mapped[str] = mapped_column(String(100), default="")
+    payload_sha256: Mapped[str] = mapped_column(String(64), default="")
+    # 시간 증명 결과 목록 (JSON 글자): [{"tsa_url", "ok", "gen_time", "file", "error"}]
+    timestamps_json: Mapped[str] = mapped_column(Text, default="[]")
+
+    record: Mapped[Record] = relationship(back_populates="signatures")
+
+    @property
+    def timestamp_results(self) -> list[dict]:
+        import json
+
+        return json.loads(self.timestamps_json or "[]")
+
+    @property
+    def timestamp_ok_count(self) -> int:
+        return sum(1 for t in self.timestamp_results if t.get("ok"))
 
 
 class Timestamp(Base):

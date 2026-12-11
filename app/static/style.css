@@ -54,3 +54,9 @@ details summary { cursor: pointer; font-size: 14px; }
 @media (max-width: 720px) { .person-edit { grid-template-columns: minmax(0, 1fr); } }
 .add-member.add-member-2 { grid-template-columns: 2fr 1fr auto; }
 @media (max-width: 720px) { .add-member.add-member-2 { grid-template-columns: minmax(0, 1fr); } }
+/* 3단계: 서명 */
+.sign-form { display: grid; grid-template-columns: auto 1fr 1fr 1fr auto; gap: 12px; align-items: end; margin-top: 14px; padding: 14px; border: 1px dashed #9CC3D1; border-radius: 10px; background: #F5FAFC; }
+.sign-form .sign-title { font-weight: 700; align-self: center; }
+label.check { flex-direction: column; }
+label.check input { margin-right: 6px; }
+@media (max-width: 900px) { .sign-form { grid-template-columns: minmax(0, 1fr); } }

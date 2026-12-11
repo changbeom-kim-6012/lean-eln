@@ -14,6 +14,7 @@ def client(monkeypatch, fake_timestamps):
     original = bundle.create_bundle
     monkeypatch.setattr(main.bundle_service, "create_bundle",
                         lambda **kw: original(**{**kw, "get_timestamps": fake_timestamps}))
+    monkeypatch.setattr(main, "sign_timestamps", fake_timestamps)
     with TestClient(main.app) as c:
         yield c
 
@@ -183,3 +184,93 @@ def test_leader_name_from_stage1_is_moved_to_members(client):
         assert [(m.name, m.role) for m in p.members] == [("옛책임", "leader")]
         # 구성원 명부에도 옮겨져요
         assert p.members[0].person is not None and p.members[0].person.name == "옛책임"
+
+
+def upload_file(client, pid, writer_mid, name="노트.txt", sign_now=True):
+    data = {"project_id": pid, "writer_member_id": writer_mid, "memo": "메모"}
+    if sign_now:
+        data["sign_now"] = "1"
+    r = client.post("/upload", data=data, files={"file": (name, "실험 기록 내용".encode())},
+                    follow_redirects=False)
+    assert r.status_code == 303, r.text
+    return int(r.headers["location"].split("/")[2].split("?")[0])
+
+
+def test_signatures_inbox_and_proof(client):
+    add_people(client, "서책임, seo@sig.kr", "서연구, seo2@sig.kr", "서열람")
+    pid = make_project(client, "서명과제", 서책임="leader", 서연구="member", 서열람="viewer")
+    writer = member_id(client, "서연구", pid)
+    leader = member_id(client, "서책임", pid)
+
+    # 1) 올릴 때 서명 안 함 → 기록자 서명 대기
+    rid = upload_file(client, pid, writer, sign_now=False)
+    page = client.get(f"/records/{rid}").text
+    assert "기록자 서명 대기" in page
+    # 서명함: 기록자에게 보임
+    page = client.get(f"/inbox?person_id={person_id('서연구')}").text
+    assert "노트.txt" in page
+    # 점검은 기록자 서명 전에 못 함
+    r = client.post(f"/records/{rid}/sign", data={"kind": "review", "member_id": leader, "confirm_name": "서책임"})
+    assert "할 수 없어요" in r.text
+    # 다른 사람은 기록자 서명 못 함
+    r = client.post(f"/records/{rid}/sign", data={"kind": "write", "member_id": leader, "confirm_name": "서책임"})
+    assert "할 수 없어요" in r.text
+    # 이름 확인이 틀리면 안 됨
+    r = client.post(f"/records/{rid}/sign", data={"kind": "write", "member_id": writer, "confirm_name": "다른이름"})
+    assert "정확히 입력" in r.text
+    r = client.post(f"/records/{rid}/sign", data={"kind": "write", "member_id": writer, "confirm_name": "서연구"})
+    assert "기록자 서명을 남겼어요" in r.text and "점검 대기" in r.text
+    # 같은 서명 두 번은 안 됨
+    r = client.post(f"/records/{rid}/sign", data={"kind": "write", "member_id": writer, "confirm_name": "서연구"})
+    assert "할 수 없어요" in r.text
+
+    # 2) 연구책임자 서명함에 점검 요청
+    page = client.get(f"/inbox?person_id={person_id('서책임')}").text
+    assert "노트.txt" in page
+    r = client.post(f"/records/{rid}/sign", data={"kind": "review", "member_id": leader,
+                                                  "confirm_name": "서 책임", "comment": "확인함"})
+    assert "점검 서명을 남겼어요" in r.text and "서명 완료" in r.text and "확인함" in r.text
+
+    # 3) 증명 파일에 서명 파일과 서명 시간 증명이 들어감
+    z = zipfile.ZipFile(io.BytesIO(client.get(f"/records/{rid}/proof").content))
+    names = set(z.namelist())
+    assert {"sig_1.json", "sig_2.json"} <= names or any(n.startswith("sig_") and n.endswith(".json") for n in names)
+    assert any(n.startswith("sig_") and n.endswith(".tsr") for n in names)
+    import json
+    sig = json.loads(z.read(sorted(n for n in names if n.endswith(".json") and n.startswith("sig_"))[-1]))
+    assert sig["kind"] == "review" and sig["signer"]["name"] == "서책임"
+
+    # 4) 올리면서 서명 → 바로 점검 대기
+    rid2 = upload_file(client, pid, writer, name="두번째.txt", sign_now=True)
+    assert "점검 대기" in client.get(f"/records/{rid2}").text
+    # 보관함 서명 상태 필터
+    page = client.get("/archive", params={"status": "review_pending", "project_id": pid}).text
+    assert "두번째.txt" in page and "노트.txt" not in page
+
+
+def test_self_review_when_only_leader(client):
+    add_people(client, "혼자책임")
+    pid = make_project(client, "혼자과제", 혼자책임="leader")
+    me = member_id(client, "혼자책임", pid)
+    rid = upload_file(client, pid, me, sign_now=True)
+    r = client.post(f"/records/{rid}/sign", data={"kind": "review", "member_id": me, "confirm_name": "혼자책임"})
+    assert "본인 점검" in r.text and "서명 완료" in r.text
+
+
+def test_excel_export(client):
+    from openpyxl import load_workbook
+    add_people(client, "엑셀책임")
+    pid = make_project(client, "엑셀과제", 엑셀책임="leader")
+    me = member_id(client, "엑셀책임", pid)
+    upload_file(client, pid, me, name="=수식처럼.txt", sign_now=True)
+    r = client.get("/archive/export.xlsx", params={"project_id": pid})
+    assert r.status_code == 200 and "spreadsheetml" in r.headers["content-type"]
+    wb = load_workbook(io.BytesIO(r.content))
+    ws = wb["기록 목록"]
+    header = [c.value for c in ws[1]]
+    assert "파일명" in header and "서명 상태" in header and "묶음 지문(SHA-256)" in header
+    row = [c.value for c in ws[2]]
+    assert row[header.index("파일명")] == "=수식처럼.txt"   # 수식이 아니라 글자로
+    assert row[header.index("서명 상태")] == "점검 대기"
+    assert row[header.index("기록자 서명")] == "엑셀책임"
+    assert ws.max_row == 2
