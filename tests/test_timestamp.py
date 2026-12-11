@@ -44,3 +44,25 @@ def test_server_failure_does_not_crash():
     client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(500)))
     result = timestamp.request_timestamp("https://tsa.example", DIGEST, client=client)
     assert not result.ok and result.error
+
+
+def test_backup_server_used_when_one_fails(monkeypatch):
+    from app import config
+    from app.services import timestamp as ts
+
+    monkeypatch.setattr(config, "TSA_URLS", ["https://a", "https://b"])
+    monkeypatch.setattr(config, "TSA_BACKUP_URLS", ["https://c", "https://d"])
+    monkeypatch.setattr(config, "TSA_TARGET", 2)
+    calls = []
+
+    def fake(url, digest):
+        calls.append(url)
+        return ts.TimestampResult(url, url != "https://a", error="" if url != "https://a" else "500")
+
+    results = ts.request_all("00" * 32, request=fake)
+    assert calls == ["https://a", "https://b", "https://c"]  # d 까지는 안 감
+    assert sum(r.ok for r in results) == 2 and len(results) == 3
+
+    calls.clear()
+    ts.request_all("00" * 32, request=lambda u, d: (calls.append(u), ts.TimestampResult(u, True))[1])
+    assert calls == ["https://a", "https://b"]  # 둘 다 성공하면 예비 서버는 안 씀

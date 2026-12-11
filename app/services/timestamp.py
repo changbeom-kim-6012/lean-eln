@@ -74,8 +74,20 @@ def request_timestamp(tsa_url: str, digest_hex: str, client: httpx.Client | None
         return TimestampResult(tsa_url, False, error=str(e)[:500])
 
 
-def request_all(digest_hex: str) -> list[TimestampResult]:
-    return [request_timestamp(url, digest_hex) for url in config.TSA_URLS]
+def request_all(digest_hex: str, request=None) -> list[TimestampResult]:
+    """기본 서버들에 요청하고, 성공이 목표(2곳)보다 적으면 예비 서버를 차례로 시도합니다.
+
+    실패한 시도도 기록으로 남겨서 화면에 보여 줍니다.
+    """
+    request = request or request_timestamp
+    results = [request(url, digest_hex) for url in config.TSA_URLS]
+    for url in config.TSA_BACKUP_URLS:
+        if sum(r.ok for r in results) >= config.TSA_TARGET:
+            break
+        if url in config.TSA_URLS:
+            continue
+        results.append(request(url, digest_hex))
+    return results
 
 
 def token_info(token_der: bytes) -> dict:

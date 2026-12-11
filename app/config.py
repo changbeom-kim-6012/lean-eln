@@ -20,6 +20,19 @@ TSA_URLS = [
     if u.strip()
 ]
 
+# 위 서버 중 실패한 곳이 있으면 차례로 대신 시도할 예비 서버 (무료)
+TSA_BACKUP_URLS = [
+    u.strip()
+    for u in os.environ.get(
+        "TSA_BACKUP_URLS",
+        "http://timestamp.globalsign.com/tsa/r6advanced1,http://timestamp.sectigo.com",
+    ).split(",")
+    if u.strip()
+]
+
+# 목표: 서로 다른 서버 몇 곳에서 시간 증명을 받을지
+TSA_TARGET = int(os.environ.get("TSA_TARGET", "2"))
+
 # 타임스탬프 서버 응답을 기다리는 최대 시간(초)
 TSA_TIMEOUT = float(os.environ.get("TSA_TIMEOUT", "15"))
 
