@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}파일 검증 · Lean ELN{% endblock %}
+{% block content %}
+<h1>파일 검증</h1>
+<section class="card" style="max-width: 760px">
+  <div class="muted" style="margin-bottom: 12px">파일을 넣으면 "그때 그 파일이 맞는지" 확인해요. 원본, 내려받은 PDF, manifest.json 모두 검사할 수 있어요.</div>
+  <form class="stack" method="post" action="/verify" enctype="multipart/form-data">
+    <input type="file" name="file" required>
+    <div><button class="btn" type="submit">검증하기</button></div>
+  </form>
+</section>
+{% if result %}
+  {% if result.record %}
+  <div class="box-ok" style="max-width: 760px">
+    <b>일치해요.</b> "{{ result.name }}"은(는) {{ result.record.created_at | kst }}에 기록된 "{{ result.record.original_name }}"의 {{ result.matched_as }}과(와) 똑같아요.
+    <div style="margin-top: 6px">프로젝트: {{ result.record.project.name }} · 시간 증명 {{ result.record.timestamp_ok_count }}곳 · <a href="/records/{{ result.record.id }}">기록 보기</a></div>
+  </div>
+  {% else %}
+  <div class="box-warn" style="max-width: 760px">
+    <b>일치하는 기록이 없어요.</b> 이 파일은 기록된 적이 없거나, 기록한 뒤 내용이 바뀌었어요. (PDF를 다른 프로그램에서 다시 저장해도 지문이 바뀌어요. 내려받은 원래 파일로 확인해 주세요.)
+  </div>
+  {% endif %}
+  <div class="hint mono" style="max-width: 760px">이 파일의 지문: {{ result.digest }}</div>
+{% endif %}
+{% endblock %}

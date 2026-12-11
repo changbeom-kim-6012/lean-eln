@@ -1,0 +1,34 @@
+"""설정 값 모음.
+
+환경 변수(.env)에서 값을 읽어 옵니다. 값이 없으면 아래 기본값을 씁니다.
+"""
+import os
+from pathlib import Path
+
+# 데이터베이스 주소. Docker에서는 PostgreSQL, 테스트·개발에서는 SQLite 파일을 씁니다.
+DATABASE_URL = os.environ.get("DATABASE_URL", "sqlite:///./data/lean_eln.db")
+
+# 올린 파일이 저장되는 폴더
+DATA_DIR = Path(os.environ.get("DATA_DIR", "./data/files")).resolve()
+
+# 무료 RFC 3161 타임스탬프 서버 목록 (2곳 이상 권장)
+TSA_URLS = [
+    u.strip()
+    for u in os.environ.get(
+        "TSA_URLS", "https://freetsa.org/tsr,http://timestamp.digicert.com"
+    ).split(",")
+    if u.strip()
+]
+
+# 타임스탬프 서버 응답을 기다리는 최대 시간(초)
+TSA_TIMEOUT = float(os.environ.get("TSA_TIMEOUT", "15"))
+
+# 누락 검사: 원본 글자 중 PDF에서 찾을 수 없는 비율이 이 값을 넘으면 경고
+TEXT_MISSING_WARN_RATIO = float(os.environ.get("TEXT_MISSING_WARN_RATIO", "0.03"))
+
+# LibreOffice 실행 파일과 변환 제한 시간(초)
+SOFFICE_BIN = os.environ.get("SOFFICE_BIN", "soffice")
+CONVERT_TIMEOUT = int(os.environ.get("CONVERT_TIMEOUT", "180"))
+
+# 한 번에 올릴 수 있는 파일 최대 크기 (기본 200MB)
+MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", str(200 * 1024 * 1024)))

@@ -1,0 +1,25 @@
+{# 기록 목록 표 (홈과 보관함에서 같이 씀) #}
+<div class="table-wrap">
+<table>
+  <thead><tr><th>올린 시각</th><th>프로젝트</th><th>파일</th><th>기록자</th><th>구분</th><th>시간 증명</th><th>누락 검사</th></tr></thead>
+  <tbody>
+  {% for r in records %}
+    <tr>
+      <td>{{ r.created_at | kst }}</td>
+      <td>{{ r.project.name }}</td>
+      <td><a href="/records/{{ r.id }}">{{ r.original_name }}</a></td>
+      <td>{{ r.writer_name or '-' }}</td>
+      <td>{{ '유료' if r.plan == 'paid' else '무료' }}</td>
+      <td>{% if r.timestamp_ok_count %}<span class="ok">{{ r.timestamp_ok_count }}곳 확인</span>{% else %}<span class="warn">실패</span>{% endif %}</td>
+      <td>
+        {% if r.text_check == 'warning' %}<span class="warn">경고</span>
+        {% elif r.text_check == 'ok' %}<span class="ok">정상</span>
+        {% else %}<span class="muted">해당 없음</span>{% endif %}
+      </td>
+    </tr>
+  {% else %}
+    <tr><td colspan="7" class="muted">아직 기록이 없어요.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>

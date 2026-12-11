@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}기록 보관함 · Lean ELN{% endblock %}
+{% block content %}
+<h1>기록 보관함</h1>
+<div class="muted">진행 중인 과제와 끝난 과제의 모든 기록을 찾아볼 수 있어요.</div>
+<form class="card" method="get" action="/archive" style="display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end">
+  <label style="flex: 1 1 220px">프로젝트
+    <select name="project_id">
+      <option value="">전체</option>
+      {% for p in projects %}<option value="{{ p.id }}" {{ 'selected' if project_id == p.id }}>{{ p.name }}</option>{% endfor %}
+    </select>
+  </label>
+  <label style="flex: 2 1 260px">검색<input name="q" value="{{ q }}" placeholder="파일명, 메모, 기록자"></label>
+  <button class="btn" type="submit">찾기</button>
+</form>
+<section class="card">
+  {% include "_records_table.html" %}
+</section>
+{% endblock %}

@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}기록 올리기 · Lean ELN{% endblock %}
+{% block content %}
+<h1>기록 올리기</h1>
+{% if not projects %}
+<div class="box-warn">먼저 <a href="/projects">프로젝트</a>를 등록해 주세요.</div>
+{% else %}
+<section class="card" style="max-width: 760px">
+  <form class="stack" method="post" action="/upload" enctype="multipart/form-data" onsubmit="this.classList.add('busy'); this.querySelector('button').disabled = true;">
+    <label>1. 프로젝트
+      <select name="project_id">
+        {% for p in projects %}<option value="{{ p.id }}">{{ p.name }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>2. 파일 (워드·엑셀·한글·PPT·PDF·사진)
+      <input type="file" name="file" required>
+    </label>
+    <label>한글에서 "PDF로 저장"한 파일 (선택)
+      <input type="file" name="user_pdf" accept=".pdf">
+      <span class="hint">함께 올리면 자동 변환 대신 이 PDF를 보기용으로 써요. 한글 파일은 자동 변환에서 내용이 빠질 수 있어서 권장해요.</span>
+    </label>
+    <div>
+      <div style="font-size: 14px; font-weight: 500; margin-bottom: 8px">3. 시간 증명 방식</div>
+      <div class="plans">
+        <label class="plan"><span><input type="radio" name="plan" value="free" checked><b>무료 (기본)</b></span><span class="hint">오픈소스 타임스탬프 2곳. 연구노트 지침 대응용</span></label>
+        <label class="plan"><span><input type="radio" name="plan" value="paid"><b>유료 (크레딧 1건)</b></span><span class="hint">국내 인증기관 연동은 업체 견적 후 추가돼요. 지금은 선택만 저장돼요.</span></label>
+      </div>
+      <div class="hint" style="margin-top: 8px; color: #B4540A">시간 증명은 올리는 순간에만 찍혀요. 나중에 유료로 바꾸면 그날 날짜로 찍힙니다.</div>
+    </div>
+    <label>4. 기록자 이름<input name="writer_name" placeholder="예: 이연구"><span class="hint">로그인 기능이 생기면 자동으로 채워져요.</span></label>
+    <label>5. 메모 한 줄 (선택)<input name="memo" placeholder="예: 3차 배합 실험 결과"></label>
+    <div><button class="btn" type="submit">올리기</button></div>
+    <div class="loading box-info">파일을 PDF로 바꾸고 시간 증명을 받고 있어요. 큰 한글 파일은 30초 정도 걸릴 수 있어요...</div>
+  </form>
+</section>
+{% endif %}
+{% endblock %}

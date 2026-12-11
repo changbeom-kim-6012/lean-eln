@@ -1,0 +1,9 @@
+fastapi==0.167.0
+uvicorn[standard]
+sqlalchemy>=2.0
+jinja2
+python-multipart
+pypdf==6.17.0
+asn1crypto==1.5.1
+httpx
+psycopg2-binary

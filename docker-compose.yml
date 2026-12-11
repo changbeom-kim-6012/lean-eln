@@ -1,0 +1,36 @@
+# 실행: docker compose up -d --build
+# 접속: http://서버주소:8000
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg2://eln:${POSTGRES_PASSWORD}@db:5432/eln
+      DATA_DIR: /data/files
+    volumes:
+      - eln_files:/data/files
+    ports:
+      # 1단계(로그인 없음)에서는 회사 안에서만 접속하세요. 인터넷에 열지 마세요.
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: eln
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: eln
+    volumes:
+      - eln_db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U eln"]
+      interval: 5s
+      retries: 10
+
+volumes:
+  eln_files:   # 올린 파일 (원본, PDF, 증명서) ← 반드시 백업
+  eln_db:      # 데이터베이스 ← 반드시 백업

@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}{{ record.original_name }} · Lean ELN{% endblock %}
+{% block content %}
+<div class="row">
+  <div>
+    <h1>{{ record.original_name }}</h1>
+    <div class="muted" style="margin-top: 4px">{{ record.project.name }} · {{ record.writer_name or '기록자 미입력' }} · {{ record.created_at | kst }}</div>
+  </div>
+  <a class="btn light" href="/archive">보관함으로</a>
+</div>
+
+{% if is_new %}
+<div class="box-ok"><b>기록이 저장됐어요.</b> 원본과 보기용 PDF를 한 묶음으로 보관하고, 묶음에 시간 증명을 받았어요. (서명 기능은 2단계에서 추가돼요.)</div>
+{% endif %}
+
+{% if record.text_check == 'warning' %}
+<div class="box-warn"><b>변환본에 빠진 내용이 있을 수 있어요.</b> 원본 글자의 약 {{ (record.text_missing_ratio * 100) | round(1) }}%가 PDF에서 보이지 않아요. 한글 프로그램에서 "PDF로 저장"한 파일을 함께 올려 다시 기록해 주세요. 원본 파일은 안전하게 보관되어 있어요.</div>
+{% endif %}
+{% if record.convert_error %}
+<div class="box-warn">{{ record.convert_error }}</div>
+{% endif %}
+
+<section class="card">
+  <h2>묶음 내용</h2>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>구분</th><th>파일</th><th>지문(SHA-256)</th><th></th></tr></thead>
+    <tbody>
+      <tr><td>원본</td><td>{{ record.original_name }} <span class="muted">({{ (record.original_size / 1024) | round(1) }} KB)</span></td><td class="mono">{{ record.original_sha256 }}</td><td><a class="btn light" href="/records/{{ record.id }}/original">원본 받기</a></td></tr>
+      {% if record.pdf_sha256 and record.pdf_source != 'original' %}
+      <tr><td>보기용 PDF</td><td>{{ record.pdf_name }}<div class="hint">{{ PDF_SOURCE_LABEL[record.pdf_source] }} · 원본 첨부됨</div></td><td class="mono">{{ record.pdf_sha256 }}</td><td><a class="btn light" href="/records/{{ record.id }}/pdf">PDF 보기</a></td></tr>
+      {% endif %}
+      <tr><td>묶음 기록</td><td>manifest.json<div class="hint">위 파일들의 지문과 정보를 담은 기록. 시간 증명은 이 지문에 찍혀요.</div></td><td class="mono">{{ record.bundle_sha256 }}</td><td><a class="btn light" href="/records/{{ record.id }}/proof">증명 파일 받기</a></td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section class="card">
+  <h2>시간 증명 (RFC 3161 타임스탬프)</h2>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>타임스탬프 서버</th><th>결과</th><th>증명 시각 (한국 시간)</th></tr></thead>
+    <tbody>
+    {% for t in record.timestamps %}
+      <tr>
+        <td>{{ t.tsa_url }}</td>
+        <td>{% if t.status == 'granted' %}<span class="ok">확인</span>{% else %}<span class="warn">실패</span><div class="hint">{{ t.error }}</div>{% endif %}</td>
+        <td>{{ t.gen_time | kst }}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="3" class="muted">타임스탬프 서버가 설정되어 있지 않아요.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% if record.timestamp_ok_count == 0 %}<div class="box-warn" style="margin-top: 12px">시간 증명을 하나도 받지 못했어요. 서버의 인터넷 연결을 확인해 주세요.</div>{% endif %}
+</section>
+
+<section class="card">
+  <h2>누락 검사</h2>
+  {% if record.text_check == 'ok' %}<span class="ok">정상</span> · 원본 글자 중 PDF에 없는 비율 {{ (record.text_missing_ratio * 100) | round(1) }}% (기준 {{ (warn_ratio * 100) | round(1) }}%)
+  {% elif record.text_check == 'warning' %}<span class="warn">경고</span> · 원본 글자 중 PDF에 없는 비율 {{ (record.text_missing_ratio * 100) | round(1) }}% (기준 {{ (warn_ratio * 100) | round(1) }}%)
+  {% else %}<span class="muted">해당 없음 (글 위주 문서인 한글·워드만 검사해요)</span>{% endif %}
+</section>
+
+<section class="card">
+  <h2>기타</h2>
+  <div>시간 증명 방식: {{ '유료 (인증기관 연동 예정)' if record.plan == 'paid' else '무료' }}</div>
+  <div>메모: {{ record.memo or '-' }}</div>
+</section>
+{% endblock %}
