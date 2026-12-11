@@ -2,6 +2,7 @@
 {% block title %}프로젝트 · Lean ELN{% endblock %}
 {% block content %}
 <h1>프로젝트</h1>
+{% if error %}<div class="box-warn">{{ error }}</div>{% endif %}
 <section class="card">
   <h2>새 프로젝트 등록</h2>
   <form class="stack" method="post" action="/projects">
@@ -10,7 +11,21 @@
       <label>시작일<input type="date" name="start_date"></label>
       <label>종료일<input type="date" name="end_date"></label>
     </div>
-    <label>연구책임자 (점검자)<input name="leader_name" placeholder="예: 김연구"><span class="hint">참여자와 역할 등록은 2단계에서 추가돼요.</span></label>
+    <div class="plans">
+      <label>연구책임자 이름<input name="leader_name" required placeholder="예: 김연구"></label>
+      <label>연구책임자 이메일 (선택)<input type="email" name="leader_email" placeholder="예: kim@company.com"></label>
+    </div>
+    <div class="plans">
+      <label>참여연구원 (선택)
+        <textarea name="members_text" rows="4" placeholder="한 줄에 한 명&#10;이연구&#10;박연구, park@company.com"></textarea>
+        <span class="hint">{{ ROLE_HELP.member }}</span>
+      </label>
+      <label>열람자 (선택)
+        <textarea name="viewers_text" rows="4" placeholder="한 줄에 한 명&#10;최대표"></textarea>
+        <span class="hint">{{ ROLE_HELP.viewer }}</span>
+      </label>
+    </div>
+    <span class="hint">이메일은 나중에 로그인(5단계)을 붙일 때 초대 주소로 써요. 지금은 비워도 돼요. 참여자는 등록 뒤에도 추가·변경할 수 있어요.</span>
     <div><button class="btn" type="submit">등록</button></div>
   </form>
 </section>
@@ -18,18 +33,20 @@
   <h2>프로젝트 목록</h2>
   <div class="table-wrap">
   <table>
-    <thead><tr><th>과제명</th><th>기간</th><th>연구책임자</th><th>기록 수</th></tr></thead>
+    <thead><tr><th>과제명</th><th>기간</th><th>연구책임자</th><th>참여자</th><th>기록 수</th><th></th></tr></thead>
     <tbody>
     {% for p in projects %}
       <tr>
-        <td><a href="/archive?project_id={{ p.id }}">{{ p.name }}</a>
+        <td><a href="/projects/{{ p.id }}">{{ p.name }}</a>
           {% if p.end_date and p.end_date < today %} <span class="muted">(종료 · {{ p.end_date.year + 30 }}년까지 보관)</span>{% endif %}</td>
         <td>{{ p.start_date or '' }} ~ {{ p.end_date or '' }}</td>
-        <td>{{ p.leader_name or '-' }}</td>
-        <td>{{ p.records | length }}</td>
+        <td>{{ p.leaders | map(attribute='name') | join(', ') or '-' }}</td>
+        <td>{{ p.active_members | length }}명</td>
+        <td><a href="/archive?project_id={{ p.id }}">{{ p.records | length }}건</a></td>
+        <td><a href="/projects/{{ p.id }}">관리</a></td>
       </tr>
     {% else %}
-      <tr><td colspan="4" class="muted">아직 프로젝트가 없어요.</td></tr>
+      <tr><td colspan="6" class="muted">아직 프로젝트가 없어요.</td></tr>
     {% endfor %}
     </tbody>
   </table>

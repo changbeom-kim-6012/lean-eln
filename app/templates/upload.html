@@ -8,8 +8,8 @@
 <section class="card" style="max-width: 760px">
   <form class="stack" method="post" action="/upload" enctype="multipart/form-data" onsubmit="this.classList.add('busy'); this.querySelector('button').disabled = true;">
     <label>1. 프로젝트
-      <select name="project_id">
-        {% for p in projects %}<option value="{{ p.id }}">{{ p.name }}</option>{% endfor %}
+      <select name="project_id" id="project_id" onchange="showWriters()">
+        {% for p in projects %}<option value="{{ p.id }}" {{ 'selected' if p.id == selected_id }}>{{ p.name }}</option>{% endfor %}
       </select>
     </label>
     <label>2. 파일 (워드·엑셀·한글·PPT·PDF·사진)
@@ -27,11 +27,36 @@
       </div>
       <div class="hint" style="margin-top: 8px; color: #B4540A">시간 증명은 올리는 순간에만 찍혀요. 나중에 유료로 바꾸면 그날 날짜로 찍힙니다.</div>
     </div>
-    <label>4. 기록자 이름<input name="writer_name" placeholder="예: 이연구"><span class="hint">로그인 기능이 생기면 자동으로 채워져요.</span></label>
+    <label>4. 기록자
+      <select name="writer_member_id" id="writer_member_id" required>
+        {% for p in projects %}{% for m in p.writers %}
+        <option value="{{ m.id }}" data-project="{{ p.id }}">{{ m.name }} ({{ m.role_label }})</option>
+        {% endfor %}{% endfor %}
+      </select>
+      <span class="hint" id="no-writer" style="display: none; color: #B4540A">이 프로젝트에는 기록을 올릴 수 있는 참여자가 없어요. <a id="no-writer-link" href="/projects">프로젝트 관리</a>에서 연구책임자나 참여연구원을 추가해 주세요.</span>
+      <span class="hint">이 프로젝트의 연구책임자·참여연구원만 보여요. 로그인 기능이 생기면 자동으로 채워져요.</span>
+    </label>
     <label>5. 메모 한 줄 (선택)<input name="memo" placeholder="예: 3차 배합 실험 결과"></label>
     <div><button class="btn" type="submit">올리기</button></div>
     <div class="loading box-info">파일을 PDF로 바꾸고 시간 증명을 받고 있어요. 큰 한글 파일은 30초 정도 걸릴 수 있어요...</div>
   </form>
 </section>
+<script>
+// 고른 프로젝트의 참여자만 기록자 목록에 보이게 합니다.
+function showWriters() {
+  const pid = document.getElementById('project_id').value;
+  const sel = document.getElementById('writer_member_id');
+  let first = null;
+  for (const opt of sel.options) {
+    const mine = opt.dataset.project === pid;
+    opt.hidden = !mine; opt.disabled = !mine;
+    if (mine && !first) first = opt;
+  }
+  sel.value = first ? first.value : '';
+  document.getElementById('no-writer').style.display = first ? 'none' : 'block';
+  document.getElementById('no-writer-link').href = '/projects/' + pid;
+}
+showWriters();
+</script>
 {% endif %}
 {% endblock %}

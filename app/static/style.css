@@ -40,3 +40,10 @@ input, select, textarea { padding: 10px 12px; border: 1px solid #C5CED8; border-
 .loading { display: none; }
 form.busy .loading { display: block; }
 @media (max-width: 720px) { .grid3, .plans { grid-template-columns: minmax(0, 1fr); } .main { padding: 20px; } }
+/* 2단계: 참여자 관리 */
+form.inline { display: inline; margin: 0; }
+.btn.small { padding: 6px 12px; min-height: 32px; font-size: 13px; }
+.add-member { display: grid; grid-template-columns: 1fr 1.4fr 1fr auto; gap: 12px; align-items: end; }
+textarea { resize: vertical; }
+details summary { cursor: pointer; font-size: 14px; }
+@media (max-width: 720px) { .add-member { grid-template-columns: minmax(0, 1fr); } }

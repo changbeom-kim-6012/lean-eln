@@ -18,16 +18,34 @@ def client(monkeypatch, fake_timestamps):
         yield c
 
 
+def member_id(client, name, project_id=None):
+    from app.db import SessionLocal
+    from app.models import ProjectMember
+    with SessionLocal() as db:
+        q = db.query(ProjectMember).filter_by(name=name)
+        if project_id:
+            q = q.filter_by(project_id=project_id)
+        return q.order_by(ProjectMember.id.desc()).first().id
+
+
+def make_project(client, **extra):
+    data = {"name": "과제A", "leader_name": "김책임", **extra}
+    r = client.post("/projects", data=data, follow_redirects=False)
+    return int(r.headers["location"].split("/")[2].split("?")[0])
+
+
 def test_full_flow(client):
     assert client.get("/").status_code == 200
     r = client.post("/projects", data={"name": "스마트 처방 시스템", "start_date": "2026-01-01",
-                                        "end_date": "2026-12-31", "leader_name": "김연구"}, follow_redirects=False)
-    assert r.status_code == 303
+                                        "end_date": "2026-12-31", "leader_name": "김연구",
+                                        "members_text": "이연구\n박연구, park@test.kr",
+                                        "viewers_text": "최대표"}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"].startswith("/projects/1")
     page = client.get("/projects").text
     assert "스마트 처방 시스템" in page
 
     content = "주간 회의록\n배합 비율 검토\n".encode("utf-8")
-    r = client.post("/upload", data={"project_id": "1", "writer_name": "이연구", "memo": "1차", "plan": "free"},
+    r = client.post("/upload", data={"project_id": "1", "writer_member_id": str(member_id(client, "이연구")), "memo": "1차", "plan": "free"},
                     files={"file": ("회의록.txt", content, "text/plain")}, follow_redirects=False)
     assert r.status_code == 303
     detail_url = r.headers["location"]
@@ -56,3 +74,67 @@ def test_full_flow(client):
 def test_upload_to_unknown_project_is_rejected(client):
     r = client.post("/upload", data={"project_id": "999"}, files={"file": ("a.txt", b"x")})
     assert r.status_code == 404
+
+
+def test_project_members_and_roles(client):
+    pid = make_project(client, leader_email="kim@test.kr", members_text="이연구", viewers_text="최대표")
+    page = client.get(f"/projects/{pid}").text
+    for text in ["김책임", "kim@test.kr", "이연구", "최대표", "연구책임자", "참여연구원", "열람자"]:
+        assert text in page
+
+    leader, viewer = member_id(client, "김책임"), member_id(client, "최대표")
+    # 하나뿐인 연구책임자는 역할을 바꾸거나 참여 종료할 수 없어요
+    r = client.post(f"/projects/{pid}/members/{leader}/role", data={"role": "member"})
+    assert "최소 1명" in r.text
+    r = client.post(f"/projects/{pid}/members/{leader}/leave")
+    assert "최소 1명" in r.text
+
+    # 참여자 추가, 같은 이메일 중복은 막아요
+    client.post(f"/projects/{pid}/members", data={"name": "정연구", "email": "jung@test.kr", "role": "leader"})
+    r = client.post(f"/projects/{pid}/members", data={"name": "정연구2", "email": "JUNG@test.kr", "role": "member"})
+    assert "이미 참여 중" in r.text
+    r = client.post(f"/projects/{pid}/members", data={"name": "x", "email": "잘못된주소", "role": "member"})
+    assert "이메일 형식" in r.text
+
+    # 책임자가 2명이 되면 원래 책임자를 연구원으로 바꿀 수 있어요
+    r = client.post(f"/projects/{pid}/members/{leader}/role", data={"role": "member"})
+    assert "참여연구원(으)로 바꿨어요" in r.text
+
+    # 열람자는 기록을 올릴 수 없어요
+    r = client.post("/upload", data={"project_id": pid, "writer_member_id": viewer},
+                    files={"file": ("a.txt", b"x")})
+    assert r.status_code == 400
+    # 다른 프로젝트 참여자로도 올릴 수 없어요
+    other = make_project(client, name="과제B", leader_name="남책임")
+    r = client.post("/upload", data={"project_id": other, "writer_member_id": member_id(client, "이연구")},
+                    files={"file": ("a.txt", b"x")})
+    assert r.status_code == 400
+
+    # 참여 종료 → 기록자 목록에서 빠지고, 다시 참여하면 돌아와요
+    lee = member_id(client, "이연구")
+    client.post(f"/projects/{pid}/members/{lee}/leave")
+    upload_page = client.get(f"/upload?project_id={pid}").text
+    assert f'value="{lee}"' not in upload_page
+    r = client.post("/upload", data={"project_id": pid, "writer_member_id": lee}, files={"file": ("a.txt", b"x")})
+    assert r.status_code == 400
+    client.post(f"/projects/{pid}/members/{lee}/rejoin")
+    assert f'value="{lee}"' in client.get(f"/upload?project_id={pid}").text
+
+    # 기본 정보 수정
+    r = client.post(f"/projects/{pid}/edit", data={"name": "과제A 개정", "start_date": "2026-03-01", "end_date": ""})
+    assert "과제A 개정" in r.text
+
+
+def test_leader_name_from_stage1_is_moved_to_members(client):
+    from app.db import SessionLocal
+    from app.main import startup
+    from app.models import Company, Project
+    with SessionLocal() as db:
+        company = db.query(Company).first()
+        db.add(Project(company_id=company.id, name="옛 과제", leader_name="옛책임"))
+        db.commit()
+    startup()
+    startup()  # 두 번 켜져도 한 번만 옮겨요
+    with SessionLocal() as db:
+        p = db.query(Project).filter_by(name="옛 과제").one()
+        assert [(m.name, m.role) for m in p.members] == [("옛책임", "leader")]

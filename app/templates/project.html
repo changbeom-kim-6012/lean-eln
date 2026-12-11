@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+{% block title %}{{ project.name }} · Lean ELN{% endblock %}
+{% block content %}
+<div class="row">
+  <h1>{{ project.name }}</h1>
+  <div class="row">
+    <a class="btn light" href="/archive?project_id={{ project.id }}">기록 {{ project.records | length }}건 보기</a>
+    <a class="btn" href="/upload?project_id={{ project.id }}">이 프로젝트에 기록 올리기</a>
+  </div>
+</div>
+{% if msg %}<div class="box-ok">{{ msg }}</div>{% endif %}
+{% if error %}<div class="box-warn">{{ error }}</div>{% endif %}
+
+<section class="card">
+  <h2>참여자 ({{ project.active_members | length }}명)</h2>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>이름</th><th>이메일</th><th>역할</th><th>할 수 있는 일</th><th></th></tr></thead>
+    <tbody>
+    {% for m in project.active_members %}
+      <tr>
+        <td><b>{{ m.name }}</b></td>
+        <td>{{ m.email or '-' }}</td>
+        <td>
+          <form method="post" action="/projects/{{ project.id }}/members/{{ m.id }}/role" class="inline">
+            <select name="role" onchange="this.form.submit()">
+              {% for key, label in ROLES.items() %}<option value="{{ key }}" {{ 'selected' if key == m.role }}>{{ label }}</option>{% endfor %}
+            </select>
+            <noscript><button class="btn light small" type="submit">변경</button></noscript>
+          </form>
+        </td>
+        <td class="muted">{{ ROLE_HELP[m.role] }}</td>
+        <td>
+          <form method="post" action="/projects/{{ project.id }}/members/{{ m.id }}/leave" class="inline"
+                onsubmit="return confirm('{{ m.name }} 님을 참여 종료로 바꿀까요? 이미 올린 기록은 남아요.')">
+            <button class="btn light small" type="submit">참여 종료</button>
+          </form>
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+
+  <h2 style="margin-top: 20px">참여자 추가</h2>
+  <form class="add-member" method="post" action="/projects/{{ project.id }}/members">
+    <label>이름<input name="name" required placeholder="예: 정연구"></label>
+    <label>이메일 (선택)<input type="email" name="email" placeholder="jung@company.com"></label>
+    <label>역할
+      <select name="role">
+        {% for key, label in ROLES.items() %}<option value="{{ key }}" {{ 'selected' if key == 'member' }}>{{ label }}</option>{% endfor %}
+      </select>
+    </label>
+    <button class="btn" type="submit">추가</button>
+  </form>
+  <p class="hint">연구책임자는 최소 1명 있어야 해요. 사람을 지우지 않고 "참여 종료"로 두는 이유는, 그 사람이 올린 기록이 30년간 남아야 하기 때문이에요.</p>
+
+  {% if ended %}
+  <details style="margin-top: 12px">
+    <summary class="muted">참여 종료한 사람 {{ ended | length }}명</summary>
+    <table style="margin-top: 8px">
+      <tbody>
+      {% for m in ended %}
+        <tr>
+          <td>{{ m.name }}</td><td>{{ m.email or '-' }}</td><td>{{ m.role_label }}</td>
+          <td class="muted">{{ m.left_at | kst }} 종료</td>
+          <td><form method="post" action="/projects/{{ project.id }}/members/{{ m.id }}/rejoin" class="inline">
+            <button class="btn light small" type="submit">다시 참여</button></form></td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </details>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>기본 정보</h2>
+  <form class="stack" method="post" action="/projects/{{ project.id }}/edit">
+    <label>과제명<input name="name" required value="{{ project.name }}"></label>
+    <div class="plans">
+      <label>시작일<input type="date" name="start_date" value="{{ project.start_date or '' }}"></label>
+      <label>종료일<input type="date" name="end_date" value="{{ project.end_date or '' }}"></label>
+    </div>
+    <div><button class="btn light" type="submit">저장</button></div>
+  </form>
+</section>
+{% endblock %}

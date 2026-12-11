@@ -2,12 +2,13 @@
 
 - Company: 고객 회사
 - Project: 연구 과제
+- ProjectMember: 프로젝트 참여자와 역할 (연구책임자 / 참여연구원 / 열람자)
 - Record: 한 번 올린 기록 = 원본 파일 + PDF 묶음
 - Timestamp: 기록 묶음에 찍힌 시간 증명 (타임스탬프 서버 1곳당 1개)
 """
 from datetime import date, datetime, timezone
 
-from sqlalchemy import Date, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
@@ -35,12 +36,70 @@ class Project(Base):
     name: Mapped[str] = mapped_column(String(300))
     start_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     end_date: Mapped[date | None] = mapped_column(Date, nullable=True)
-    # 2단계에서 참여자·역할 표로 바뀔 예정. 지금은 이름만 적어 둡니다.
+    # 1단계에서 쓰던 칸. 2단계부터는 참여자 표(ProjectMember)를 씁니다.
+    # 예전 자료를 옮길 때만 읽어요.
     leader_name: Mapped[str] = mapped_column(String(100), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     company: Mapped[Company] = relationship(back_populates="projects")
     records: Mapped[list["Record"]] = relationship(back_populates="project")
+    members: Mapped[list["ProjectMember"]] = relationship(
+        back_populates="project", order_by="ProjectMember.id"
+    )
+
+    @property
+    def active_members(self) -> list["ProjectMember"]:
+        """지금 참여 중인 사람들 (역할 순서: 책임자 → 연구원 → 열람자)."""
+        order = {r: i for i, r in enumerate(ROLES)}
+        return sorted((m for m in self.members if m.active), key=lambda m: (order.get(m.role, 9), m.id))
+
+    @property
+    def leaders(self) -> list["ProjectMember"]:
+        return [m for m in self.active_members if m.role == "leader"]
+
+    @property
+    def writers(self) -> list["ProjectMember"]:
+        """기록을 올릴 수 있는 사람 = 연구책임자 + 참여연구원."""
+        return [m for m in self.active_members if m.role in WRITER_ROLES]
+
+
+# 역할: 저장할 때 쓰는 이름 → 화면에 보이는 이름
+ROLES = {
+    "leader": "연구책임자",
+    "member": "참여연구원",
+    "viewer": "열람자",
+}
+ROLE_HELP = {
+    "leader": "기록 올리기 + 점검·서명(3단계) + 참여자 관리",
+    "member": "기록 올리기",
+    "viewer": "보기만 (외부 위원, 경영진 등)",
+}
+WRITER_ROLES = ("leader", "member")
+
+
+class ProjectMember(Base):
+    """프로젝트 참여자. 사람은 같아도 프로젝트마다 역할이 다를 수 있어요.
+
+    기록과 연결된 사람이 있을 수 있어서 지우지 않고 '참여 종료'로 표시합니다.
+    5단계(로그인)에서 이메일로 계정과 연결할 예정이에요.
+    """
+
+    __tablename__ = "project_members"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id"), index=True)
+    name: Mapped[str] = mapped_column(String(100))
+    email: Mapped[str] = mapped_column(String(200), default="")
+    role: Mapped[str] = mapped_column(String(20), default="member")  # leader / member / viewer
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    left_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    project: Mapped[Project] = relationship(back_populates="members")
+
+    @property
+    def role_label(self) -> str:
+        return ROLES.get(self.role, self.role)
 
 
 class Record(Base):
@@ -48,7 +107,7 @@ class Record(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id"))
-    # 2단계에서 로그인 사용자와 연결 예정. 지금은 이름만 저장합니다.
+    # 올린 사람 이름 (참여자 목록에서 고른 사람). 이름이 나중에 바뀌어도 기록 당시 이름이 남아요.
     writer_name: Mapped[str] = mapped_column(String(100), default="")
     memo: Mapped[str] = mapped_column(Text, default="")
     plan: Mapped[str] = mapped_column(String(10), default="free")  # free / paid

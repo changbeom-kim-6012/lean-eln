@@ -1,20 +1,22 @@
-"""Lean ELN 웹 서버 (1단계).
+"""Lean ELN 웹 서버 (2단계).
 
 화면 목록:
   /                 홈 (최근 기록)
   /projects         프로젝트 목록과 새 프로젝트 등록
+  /projects/{id}    프로젝트 상세 (기본 정보 수정, 참여자와 역할 관리)
   /upload           기록 올리기
   /records/{id}     기록 상세 (묶음, 지문, 시간 증명, 누락 검사)
   /archive          기록 보관함 (검색)
   /verify           파일 검증 (그때 그 파일이 맞는지)
 
-주의: 1단계에는 로그인이 없어요. 로그인(5단계)이 생기기 전에는 회사 안에서만 쓰세요.
+주의: 아직 로그인이 없어요. 로그인(5단계)이 생기기 전에는 회사 안에서만 쓰세요.
 """
 import io
 import tempfile
 import zipfile
 from contextlib import asynccontextmanager
 from datetime import date
+from urllib.parse import quote
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -26,7 +28,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from . import config
 from .db import Base, SessionLocal, engine, get_db
-from .models import Company, Project, Record, Timestamp
+from .models import ROLE_HELP, ROLES, Company, Project, ProjectMember, Record, Timestamp, utcnow
 from .services import bundle as bundle_service
 from .services.hashing import sha256_file
 
@@ -64,6 +66,8 @@ def kst(dt):
 
 templates.env.filters["kst"] = kst
 templates.env.globals["PDF_SOURCE_LABEL"] = PDF_SOURCE_LABEL
+templates.env.globals["ROLES"] = ROLES
+templates.env.globals["ROLE_HELP"] = ROLE_HELP
 
 
 def startup() -> None:
@@ -75,6 +79,18 @@ def startup() -> None:
         if db.scalar(select(Company).limit(1)) is None:
             db.add(Company(name="우리회사"))
             db.commit()
+        _move_old_leaders(db)
+
+
+def _move_old_leaders(db: Session) -> None:
+    """1단계에서 이름만 적어 둔 연구책임자를 참여자 표로 옮깁니다 (한 번만 일어나요)."""
+    projects_without_members = db.scalars(
+        select(Project).where(~Project.members.any()).where(Project.leader_name != "")
+    ).all()
+    for p in projects_without_members:
+        db.add(ProjectMember(project_id=p.id, name=p.leader_name, role="leader"))
+    if projects_without_members:
+        db.commit()
 
 
 def current_company(db: Session) -> Company:
@@ -106,16 +122,69 @@ def home(request: Request, db: Session = Depends(get_db)):
 
 
 # ---------- 프로젝트 ----------
+def _clean_email(email: str) -> str:
+    email = email.strip()
+    if email and ("@" not in email or " " in email or len(email) > 200):
+        raise ValueError(f"이메일 형식이 이상해요: {email}")
+    return email.lower()
+
+
+def _parse_people(text: str) -> list[tuple[str, str]]:
+    """여러 줄 입력을 (이름, 이메일) 목록으로 바꿉니다.
+
+    한 줄에 한 명: "이연구" 또는 "이연구, lee@company.com"
+    """
+    people = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        name, _, email = line.partition(",")
+        name = name.strip()
+        if not name:
+            continue
+        people.append((name[:100], _clean_email(email)))
+    return people
+
+
+def _get_project(db: Session, project_id: int) -> Project:
+    company = current_company(db)
+    project = db.scalar(
+        select(Project)
+        .where(Project.id == project_id)
+        .options(selectinload(Project.members), selectinload(Project.records))
+    )
+    if project is None or project.company_id != company.id:
+        raise HTTPException(404, "프로젝트를 찾을 수 없어요.")
+    return project
+
+
+def _back(project_id: int, msg: str = "", error: bool = False) -> RedirectResponse:
+    url = f"/projects/{project_id}"
+    if msg:
+        url += f"?{'error' if error else 'msg'}={quote(msg)}"
+    return RedirectResponse(url, status_code=303)
+
+
+def _parse_date(value: str) -> date | None:
+    try:
+        return date.fromisoformat(value) if value else None
+    except ValueError:
+        raise HTTPException(400, f"날짜 형식이 이상해요: {value}")
+
+
 @app.get("/projects")
-def projects(request: Request, db: Session = Depends(get_db)):
+def projects(request: Request, error: str = "", db: Session = Depends(get_db)):
     company = current_company(db)
     rows = db.scalars(
         select(Project)
         .where(Project.company_id == company.id)
-        .options(selectinload(Project.records))
+        .options(selectinload(Project.records), selectinload(Project.members))
         .order_by(Project.id.desc())
     ).all()
-    return render(request, "projects.html", active="projects", projects=rows, today=date.today())
+    return render(
+        request, "projects.html", active="projects", projects=rows, today=date.today(), error=error
+    )
 
 
 @app.post("/projects")
@@ -124,33 +193,157 @@ def create_project(
     start_date: str = Form(""),
     end_date: str = Form(""),
     leader_name: str = Form(""),
+    leader_email: str = Form(""),
+    members_text: str = Form(""),
+    viewers_text: str = Form(""),
     db: Session = Depends(get_db),
 ):
     name = name.strip()
+    leader_name = leader_name.strip()
     if not name:
         raise HTTPException(400, "과제명을 입력해 주세요.")
+    if not leader_name:
+        raise HTTPException(400, "연구책임자 이름을 입력해 주세요.")
+    try:
+        leader_email = _clean_email(leader_email)
+        members = _parse_people(members_text)
+        viewers = _parse_people(viewers_text)
+    except ValueError as e:
+        return RedirectResponse(f"/projects?error={quote(str(e))}", status_code=303)
+
     company = current_company(db)
-    db.add(
-        Project(
-            company_id=company.id,
-            name=name,
-            start_date=date.fromisoformat(start_date) if start_date else None,
-            end_date=date.fromisoformat(end_date) if end_date else None,
-            leader_name=leader_name.strip(),
-        )
+    project = Project(
+        company_id=company.id,
+        name=name,
+        start_date=_parse_date(start_date),
+        end_date=_parse_date(end_date),
+        leader_name=leader_name,
     )
+    db.add(project)
+    db.flush()
+    db.add(ProjectMember(project_id=project.id, name=leader_name[:100], email=leader_email, role="leader"))
+    for person_name, email in members:
+        db.add(ProjectMember(project_id=project.id, name=person_name, email=email, role="member"))
+    for person_name, email in viewers:
+        db.add(ProjectMember(project_id=project.id, name=person_name, email=email, role="viewer"))
     db.commit()
-    return RedirectResponse("/projects", status_code=303)
+    return RedirectResponse(f"/projects/{project.id}?msg={quote('프로젝트를 등록했어요.')}", status_code=303)
+
+
+@app.get("/projects/{project_id}")
+def project_detail(
+    project_id: int, request: Request, msg: str = "", error: str = "", db: Session = Depends(get_db)
+):
+    project = _get_project(db, project_id)
+    ended = [m for m in project.members if not m.active]
+    return render(
+        request, "project.html", active="projects", project=project, ended=ended,
+        msg=msg, error=error,
+    )
+
+
+@app.post("/projects/{project_id}/edit")
+def edit_project(
+    project_id: int,
+    name: str = Form(...),
+    start_date: str = Form(""),
+    end_date: str = Form(""),
+    db: Session = Depends(get_db),
+):
+    project = _get_project(db, project_id)
+    if not name.strip():
+        return _back(project_id, "과제명을 입력해 주세요.", error=True)
+    project.name = name.strip()
+    project.start_date = _parse_date(start_date)
+    project.end_date = _parse_date(end_date)
+    db.commit()
+    return _back(project_id, "기본 정보를 저장했어요.")
+
+
+@app.post("/projects/{project_id}/members")
+def add_member(
+    project_id: int,
+    name: str = Form(""),
+    email: str = Form(""),
+    role: str = Form("member"),
+    db: Session = Depends(get_db),
+):
+    project = _get_project(db, project_id)
+    name = name.strip()
+    if not name:
+        return _back(project_id, "이름을 입력해 주세요.", error=True)
+    if role not in ROLES:
+        return _back(project_id, "역할을 골라 주세요.", error=True)
+    try:
+        email = _clean_email(email)
+    except ValueError as e:
+        return _back(project_id, str(e), error=True)
+    if email and any(m.email == email for m in project.active_members):
+        return _back(project_id, f"{email} 은(는) 이미 참여 중이에요.", error=True)
+    db.add(ProjectMember(project_id=project.id, name=name[:100], email=email, role=role))
+    db.commit()
+    return _back(project_id, f"{name} 님을 {ROLES[role]}(으)로 추가했어요.")
+
+
+def _get_member(project: Project, member_id: int) -> ProjectMember:
+    member = next((m for m in project.members if m.id == member_id), None)
+    if member is None:
+        raise HTTPException(404, "참여자를 찾을 수 없어요.")
+    return member
+
+
+def _is_last_leader(project: Project, member: ProjectMember) -> bool:
+    return member.active and member.role == "leader" and len(project.leaders) <= 1
+
+
+@app.post("/projects/{project_id}/members/{member_id}/role")
+def change_role(project_id: int, member_id: int, role: str = Form(...), db: Session = Depends(get_db)):
+    project = _get_project(db, project_id)
+    member = _get_member(project, member_id)
+    if role not in ROLES:
+        return _back(project_id, "역할을 골라 주세요.", error=True)
+    if role != "leader" and _is_last_leader(project, member):
+        return _back(project_id, "연구책임자는 최소 1명 있어야 해요. 다른 사람을 먼저 연구책임자로 지정해 주세요.", error=True)
+    member.role = role
+    db.commit()
+    return _back(project_id, f"{member.name} 님의 역할을 {ROLES[role]}(으)로 바꿨어요.")
+
+
+@app.post("/projects/{project_id}/members/{member_id}/leave")
+def member_leave(project_id: int, member_id: int, db: Session = Depends(get_db)):
+    project = _get_project(db, project_id)
+    member = _get_member(project, member_id)
+    if _is_last_leader(project, member):
+        return _back(project_id, "연구책임자는 최소 1명 있어야 해요. 다른 사람을 먼저 연구책임자로 지정해 주세요.", error=True)
+    member.active = False
+    member.left_at = utcnow()
+    db.commit()
+    return _back(project_id, f"{member.name} 님을 참여 종료로 바꿨어요. 이미 올린 기록은 그대로 남아요.")
+
+
+@app.post("/projects/{project_id}/members/{member_id}/rejoin")
+def member_rejoin(project_id: int, member_id: int, db: Session = Depends(get_db)):
+    project = _get_project(db, project_id)
+    member = _get_member(project, member_id)
+    if member.email and any(m.email == member.email for m in project.active_members):
+        return _back(project_id, f"{member.email} 은(는) 이미 참여 중이에요.", error=True)
+    member.active = True
+    member.left_at = None
+    db.commit()
+    return _back(project_id, f"{member.name} 님이 다시 참여해요.")
 
 
 # ---------- 기록 올리기 ----------
 @app.get("/upload")
-def upload_form(request: Request, db: Session = Depends(get_db)):
+def upload_form(request: Request, project_id: int | None = None, db: Session = Depends(get_db)):
     company = current_company(db)
     rows = db.scalars(
-        select(Project).where(Project.company_id == company.id).order_by(Project.id.desc())
+        select(Project)
+        .where(Project.company_id == company.id)
+        .options(selectinload(Project.members))
+        .order_by(Project.id.desc())
     ).all()
-    return render(request, "upload.html", active="upload", projects=rows)
+    return render(request, "upload.html", active="upload", projects=rows, selected_id=project_id)
 
 
 def _save_upload(upload: UploadFile, folder: Path, name: str) -> Path:
@@ -168,7 +361,7 @@ def _save_upload(upload: UploadFile, folder: Path, name: str) -> Path:
 @app.post("/upload")
 def upload(
     project_id: int = Form(...),
-    writer_name: str = Form(""),
+    writer_member_id: int | None = Form(None),
     memo: str = Form(""),
     plan: str = Form("free"),
     file: UploadFile = File(...),
@@ -176,9 +369,12 @@ def upload(
     db: Session = Depends(get_db),
 ):
     company = current_company(db)
-    project = db.get(Project, project_id)
-    if project is None or project.company_id != company.id:
-        raise HTTPException(404, "프로젝트를 찾을 수 없어요.")
+    project = _get_project(db, project_id)
+    # 기록자는 이 프로젝트의 연구책임자·참여연구원 중 한 명이어야 해요 (열람자는 못 올려요).
+    writer = next((m for m in project.writers if m.id == writer_member_id), None)
+    if writer is None:
+        raise HTTPException(400, "기록자를 참여자 목록에서 골라 주세요. 열람자는 기록을 올릴 수 없어요.")
+    writer_name = writer.name
     if not file.filename:
         raise HTTPException(400, "파일을 골라 주세요.")
     plan = "paid" if plan == "paid" else "free"
@@ -199,7 +395,7 @@ def upload(
             meta={
                 "company": company.name,
                 "project": {"id": project.id, "name": project.name},
-                "writer": writer_name.strip(),
+                "writer": {"name": writer_name, "email": writer.email, "role": ROLES[writer.role]},
                 "memo": memo.strip(),
                 "plan": plan,
             },
@@ -207,7 +403,7 @@ def upload(
 
     record = Record(
         project_id=project.id,
-        writer_name=writer_name.strip(),
+        writer_name=writer_name,
         memo=memo.strip(),
         plan=plan,
         original_name=Path(file.filename).name,
