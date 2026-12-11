@@ -23,7 +23,7 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Upload
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, text
 from sqlalchemy.orm import Session, selectinload
 
 from . import config
@@ -73,13 +73,19 @@ templates.env.globals["ROLE_HELP"] = ROLE_HELP
 def startup() -> None:
     """서버가 켜질 때 한 번: 폴더와 표를 만들고, 회사가 없으면 하나 만듭니다."""
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-    Base.metadata.create_all(engine)
-    # 1단계에서는 회사가 하나뿐이에요. 없으면 하나 만듭니다.
-    with SessionLocal() as db:
-        if db.scalar(select(Company).limit(1)) is None:
-            db.add(Company(name="우리회사"))
-            db.commit()
-        _move_old_leaders(db)
+    # 서버 안의 일꾼(worker) 여러 개가 동시에 켜지면서 표를 동시에 만들다 부딪히지 않게,
+    # PostgreSQL에서는 "자물쇠"를 잡은 일꾼 하나만 준비 작업을 하고 나머지는 기다립니다.
+    with engine.begin() as conn:
+        if conn.dialect.name == "postgresql":
+            conn.execute(text("SELECT pg_advisory_xact_lock(7240611)"))
+        Base.metadata.create_all(conn)
+        with Session(bind=conn) as db:
+            # 지금은 회사가 하나뿐이에요. 없으면 하나 만듭니다.
+            if db.scalar(select(Company).limit(1)) is None:
+                db.add(Company(name="우리회사"))
+                db.flush()
+            _move_old_leaders(db)
+            db.flush()
 
 
 def _move_old_leaders(db: Session) -> None:
@@ -89,8 +95,6 @@ def _move_old_leaders(db: Session) -> None:
     ).all()
     for p in projects_without_members:
         db.add(ProjectMember(project_id=p.id, name=p.leader_name, role="leader"))
-    if projects_without_members:
-        db.commit()
 
 
 def current_company(db: Session) -> Company:
