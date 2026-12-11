@@ -435,3 +435,123 @@ def test_project_export_zip(client):
     # 참여연구원은 통째로 내보내기를 못 해요
     member = browser_for(client, "내보내기연구")
     assert member.get(f"/projects/{pid}/export.zip").status_code == 403
+
+
+def super_browser(client):
+    """수퍼관리자 브라우저 (OTP 켠 상태)."""
+    from app.db import SessionLocal
+    from app.models import Person
+    if not hasattr(super_browser, "secret"):
+        add_people(client, "운영자, ops@test.kr")
+        with SessionLocal() as db:
+            p = db.query(Person).filter_by(email="ops@test.kr").one()
+            p.is_super = True
+            db.commit()
+        c = browser_for(client, "운영자")
+        page = c.get("/account").text
+        super_browser.secret = re.search(r'<div class="mono" style="font-size: 15px">([A-Z2-7]+)</div>', page).group(1)
+        c.post("/account/otp/enable", data={"code": auth.totp_code(super_browser.secret)})
+        return c
+    c = new_browser()
+    login(c, "ops@test.kr")
+    c.post("/login/otp", data={"code": auth.totp_code(super_browser.secret)})
+    return c
+
+
+def test_super_admin_access(client):
+    add_people(client, "일반이, normal@super.kr")
+    normal = browser_for(client, "일반이")
+    assert normal.get("/super").status_code == 403
+    # 수퍼관리자라도 OTP를 안 켰으면 내 정보로 보내요 (처음 설정한 관리자는 자동으로 수퍼관리자)
+    r = client.get("/super", follow_redirects=False)
+    assert r.status_code == 303 and "super_otp" in r.headers["location"]
+    s = super_browser(client)
+    assert s.get("/super").status_code == 200
+    assert s.get("/super/security").status_code == 200
+    page = s.get("/super/system").text
+    assert "데이터베이스" in page and "타임스탬프 서버" in page
+
+
+def test_super_company_billing_and_status(client):
+    from datetime import date, timedelta
+    s = super_browser(client)
+    page = s.post("/super/companies", data={"name": "미납고객", "admin_name": "미납관리자",
+                                            "admin_email": "boss@late.kr", "monthly_fee": "30,000"}).text
+    link = re.search(r"/invite/[A-Za-z0-9_\-]+", page).group(0)
+    cust = new_browser()
+    cust.post(link, data={"password": PW, "password2": PW})
+    # 고객사 관리자가 프로젝트를 만들고 기록을 올려요
+    pid = make_project(cust, "고객과제", 미납관리자="leader")
+    rid = upload_file(cust, pid, name="고객기록.txt", sign_now=False)
+
+    from app.db import SessionLocal
+    from app.models import Company, Invoice
+    with SessionLocal() as db:
+        cid = db.query(Company).filter_by(name="미납고객").one().id
+
+    # 기한이 지난 청구서 → 권장 단계 표시
+    overdue = (date.today() - timedelta(days=35)).isoformat()
+    r = s.post(f"/super/companies/{cid}/invoices", data={"period": "2026-10", "amount": "30000", "due_date": overdue})
+    assert "33,000원" in r.text            # 부가세 10% 포함
+    page = s.get("/super").text
+    assert "미납고객" in page and "읽기 전용" in page   # 30일 넘게 지남 → 읽기 전용 권장
+
+    # 고객사 관리자 화면에 청구 내역
+    assert "2026-10" in cust.get("/settings/people").text
+
+    # 읽기 전용으로 바꾸면: 올리기·서명·새 프로젝트 막힘, 열람·내보내기는 가능
+    r = s.post(f"/super/companies/{cid}/status", data={"status": "readonly", "note": "10월분 미납"})
+    assert "읽기 전용" in r.text
+    assert "읽기 전용" in cust.get("/").text                     # 안내 표시
+    upload_file(cust, pid, expect=403)
+    assert cust.post(f"/records/{rid}/sign", data={"kind": "write", "password": PW}).status_code == 403
+    assert cust.post("/projects", data={"name": "새과제"}).status_code == 403
+    assert cust.get(f"/records/{rid}").status_code == 200
+    assert cust.get(f"/records/{rid}/original").status_code == 200
+    assert cust.get(f"/projects/{pid}/export.zip").status_code == 200
+
+    # 입금 확인 → 세금계산서 기록 → 정상 복구
+    with SessionLocal() as db:
+        inv_id = db.query(Invoice).filter_by(company_id=cid, period="2026-10").one().id
+    r = s.post(f"/super/invoices/{inv_id}/paid", data={"paid_amount": "33000", "payer_name": "미납고객(주)"})
+    assert "입금을 확인했어요" in r.text
+    r = s.post(f"/super/invoices/{inv_id}/tax", data={"tax_invoice_no": "20261211-1234"})
+    assert "20261211-1234" in r.text
+    assert "취소할 수 없어요" in s.post(f"/super/invoices/{inv_id}/void").text
+    s.post(f"/super/companies/{cid}/status", data={"status": "active"})
+    assert upload_file(cust, pid, name="복구후.txt") > 0
+
+    # 해지 예정: 날짜 안내
+    s.post(f"/super/companies/{cid}/status", data={"status": "terminating", "terminate_on": "2027-01-31"})
+    assert "2027-01-31" in cust.get("/").text
+    s.post(f"/super/companies/{cid}/status", data={"status": "active"})
+
+    # 월 일괄 청구: 같은 달은 두 번 안 만들어요
+    r = s.post("/super/invoices/generate", data={"period": "2026-12"})
+    assert "청구서" in r.text
+    with SessionLocal() as db:
+        n1 = db.query(Invoice).filter_by(company_id=cid, period="2026-12").count()
+    s.post("/super/invoices/generate", data={"period": "2026-12"})
+    with SessionLocal() as db:
+        assert db.query(Invoice).filter_by(company_id=cid, period="2026-12").count() == n1 == 1
+
+    # 기록(감사 로그)에 남아요
+    page = s.get(f"/super/companies/{cid}").text
+    assert "상태 변경" in page and "입금 확인" in page
+
+
+def test_super_cannot_lock_own_company(client):
+    s = super_browser(client)
+    from app.db import SessionLocal
+    from app.models import Person
+    with SessionLocal() as db:
+        cid = db.query(Person).filter_by(email="ops@test.kr").one().company_id
+    assert "바꿀 수 없어요" in s.post(f"/super/companies/{cid}/status", data={"status": "readonly"}).text
+
+
+def test_login_failures_are_logged(client):
+    anon = new_browser()
+    login(anon, "nobody@nowhere.kr", "wrong-pass-1")
+    s = super_browser(client)
+    page = s.get("/super/security").text
+    assert "nobody@nowhere.kr" in page

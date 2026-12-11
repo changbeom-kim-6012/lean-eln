@@ -3,6 +3,7 @@
 {% block content %}
 <h1>내 정보</h1>
 {% if otp_required and not me.totp_enabled %}<div class="box-warn">회사에서 OTP를 필수로 정했어요. 아래에서 OTP를 등록해야 다른 화면을 쓸 수 있어요.</div>{% endif %}
+{% if request.query_params.get('super_otp') %}<div class="box-warn">수퍼관리자 화면은 안전을 위해 OTP를 켜야 들어갈 수 있어요. 아래에서 OTP를 먼저 켜 주세요.</div>{% endif %}
 {% if msg %}<div class="box-ok">{{ msg }}</div>{% endif %}
 {% if error %}<div class="box-warn">{{ error }}</div>{% endif %}
 <section class="card">

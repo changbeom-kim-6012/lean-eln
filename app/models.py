@@ -7,6 +7,8 @@
 - Record: 한 번 올린 기록 = 원본 파일 + PDF 묶음
 - Timestamp: 기록 묶음에 찍힌 시간 증명 (타임스탬프 서버 1곳당 1개)
 - LoginSession: 로그인 상태 (브라우저 쿠키 하나 = 한 줄)
+- Invoice: 청구서 (수퍼관리자가 관리, 입금·세금계산서 기록)
+- AuditLog: 중요한 일 기록 (로그인 성공/실패, 수퍼관리자 작업)
 - Signature: 기록자 서명 / 연구책임자 점검 서명 (서명에도 시간 증명을 받아요)
 """
 from datetime import date, datetime, timezone
@@ -29,6 +31,28 @@ class Company(Base):
     # 회사 전체에 OTP(휴대폰 인증 앱)를 꼭 쓰게 할지
     otp_required: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    # ----- 수퍼관리자용 (6단계) -----
+    # 상태: active 정상 / grace 유예 / readonly 읽기 전용 / terminating 해지 예정
+    status: Mapped[str] = mapped_column(String(20), default="active")
+    status_note: Mapped[str] = mapped_column(Text, default="")
+    status_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    terminate_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    monthly_fee: Mapped[int] = mapped_column(Integer, default=0)  # 월 기본료 (원, 부가세 별도)
+    business_no: Mapped[str] = mapped_column(String(20), default="")  # 사업자등록번호
+    billing_name: Mapped[str] = mapped_column(String(100), default="")  # 청구 담당자
+    billing_email: Mapped[str] = mapped_column(String(200), default="")
+    billing_phone: Mapped[str] = mapped_column(String(50), default="")
+    admin_memo: Mapped[str] = mapped_column(Text, default="")  # 수퍼관리자만 보는 메모
+
+    @property
+    def can_write(self) -> bool:
+        """올리기·서명·새 프로젝트가 되는지. 읽기 전용/해지 예정이면 막혀요 (열람·내보내기는 항상 가능)."""
+        return self.status in ("active", "grace")
+
+    @property
+    def status_label(self) -> str:
+        return COMPANY_STATUS.get(self.status, self.status)
 
     projects: Mapped[list["Project"]] = relationship(back_populates="company")
     people: Mapped[list["Person"]] = relationship(back_populates="company", order_by="Person.name")
@@ -53,6 +77,7 @@ class Person(Base):
 
     # ----- 로그인 (5단계) -----
     is_admin: Mapped[bool] = mapped_column(Boolean, default=False)  # 기업 관리자
+    is_super: Mapped[bool] = mapped_column(Boolean, default=False)  # 수퍼관리자 (서비스 운영자)
     password_hash: Mapped[str] = mapped_column(String(300), default="")
     totp_secret: Mapped[str] = mapped_column(String(64), default="")
     totp_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -295,3 +320,70 @@ class LoginSession(Base):
     user_agent: Mapped[str] = mapped_column(String(300), default="")
 
     person: Mapped[Person] = relationship()
+
+
+COMPANY_STATUS = {
+    "active": "정상",
+    "grace": "유예",
+    "readonly": "읽기 전용",
+    "terminating": "해지 예정",
+}
+COMPANY_STATUS_HELP = {
+    "active": "모든 기능 사용",
+    "grace": "모든 기능 사용 + 미납 안내 표시",
+    "readonly": "열람·내려받기·내보내기만 (올리기·서명·새 프로젝트 막힘)",
+    "terminating": "읽기 전용 + 해지 예정일 안내. 그 전에 자료를 내보내도록 안내",
+}
+INVOICE_STATUS = {"unpaid": "미납", "paid": "입금 완료", "void": "취소"}
+
+
+class Invoice(Base):
+    """청구서 한 장 (보통 한 달에 한 장)."""
+
+    __tablename__ = "invoices"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey("companies.id"), index=True)
+    period: Mapped[str] = mapped_column(String(7))  # 2026-12
+    title: Mapped[str] = mapped_column(String(200), default="")
+    amount: Mapped[int] = mapped_column(Integer)  # 공급가액 (원)
+    vat: Mapped[int] = mapped_column(Integer, default=0)  # 부가세 (원)
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    due_date: Mapped[date] = mapped_column(Date)
+    status: Mapped[str] = mapped_column(String(10), default="unpaid")  # unpaid / paid / void
+    paid_at: Mapped[date | None] = mapped_column(Date, nullable=True)
+    paid_amount: Mapped[int] = mapped_column(Integer, default=0)
+    payer_name: Mapped[str] = mapped_column(String(100), default="")  # 입금자명
+    tax_invoice_no: Mapped[str] = mapped_column(String(50), default="")  # 세금계산서 승인번호
+    tax_invoice_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    memo: Mapped[str] = mapped_column(Text, default="")
+
+    company: Mapped[Company] = relationship()
+
+    @property
+    def total(self) -> int:
+        return self.amount + self.vat
+
+    @property
+    def status_label(self) -> str:
+        return INVOICE_STATUS.get(self.status, self.status)
+
+    def overdue_days(self, today: date) -> int:
+        if self.status != "unpaid" or today <= self.due_date:
+            return 0
+        return (today - self.due_date).days
+
+
+class AuditLog(Base):
+    """중요한 일 기록. 고치거나 지우지 않아요."""
+
+    __tablename__ = "audit_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    company_id: Mapped[int | None] = mapped_column(ForeignKey("companies.id"), nullable=True, index=True)
+    person_id: Mapped[int | None] = mapped_column(ForeignKey("people.id"), nullable=True)
+    actor: Mapped[str] = mapped_column(String(200), default="")  # 누가 (이름 또는 이메일)
+    action: Mapped[str] = mapped_column(String(50), index=True)  # login_ok, login_fail, super_status ...
+    detail: Mapped[str] = mapped_column(Text, default="")
+    ip: Mapped[str] = mapped_column(String(64), default="")

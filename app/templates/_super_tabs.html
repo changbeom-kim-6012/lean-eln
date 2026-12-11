@@ -1,0 +1,8 @@
+<div class="row" style="justify-content: flex-start; gap: 8px">
+  <a class="btn light small" href="/super">회사</a>
+  <a class="btn light small" href="/super/invoices">청구서</a>
+  <a class="btn light small" href="/super/security">보안</a>
+  <a class="btn light small" href="/super/system">시스템 상태</a>
+</div>
+{% if msg %}<div class="box-ok">{{ msg }}</div>{% endif %}
+{% if error %}<div class="box-warn">{{ error }}</div>{% endif %}

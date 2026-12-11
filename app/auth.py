@@ -183,3 +183,12 @@ def admin_user(me: Person = Depends(current_user)) -> Person:
     if not me.is_admin:
         raise HTTPException(403, "기업 관리자만 할 수 있어요.")
     return me
+
+
+def super_user(me: Person = Depends(current_user)) -> Person:
+    """수퍼관리자 (서비스 운영자). 안전을 위해 OTP를 켠 경우에만 들어갈 수 있어요."""
+    if not me.is_super:
+        raise HTTPException(403, "수퍼관리자만 들어갈 수 있어요.")
+    if not me.totp_enabled:
+        raise LoginRedirect("/account?super_otp=1")
+    return me

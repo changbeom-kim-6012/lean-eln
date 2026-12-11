@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}청구서 · 수퍼관리자{% endblock %}
+{% block content %}
+<h1>수퍼관리자 · 청구서</h1>
+{% include "_super_tabs.html" %}
+<section class="card">
+  <h2>월 일괄 청구</h2>
+  <form class="add-member add-member-2" method="post" action="/super/invoices/generate">
+    <label>청구 월<input name="period" value="{{ default_period }}"></label>
+    <label>납부 기한<input type="date" name="due_date" value="{{ default_due }}"></label>
+    <button class="btn" type="submit">일괄 만들기</button>
+  </form>
+  <p class="hint">월 기본료가 있는 회사 중 그 달 청구서가 없는 곳에 만들어요 (해지 예정 회사는 빼요).</p>
+</section>
+<form class="card" method="get" action="/super/invoices" style="display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end">
+  <label>상태<select name="status"><option value="">전체</option>{% for k, v in INVOICE_STATUS.items() %}<option value="{{ k }}" {{ 'selected' if status == k }}>{{ v }}</option>{% endfor %}</select></label>
+  <label>청구 월<input name="period" value="{{ period }}" placeholder="2026-12"></label>
+  <button class="btn light" type="submit">찾기</button>
+  <span class="muted">미납 {{ won(sums.unpaid) }} · 입금 {{ won(sums.paid) }}</span>
+</form>
+<section class="card">
+  {% set show_company = True %}{% set back = '/super/invoices' %}
+  {% include "_invoice_table.html" %}
+</section>
+{% endblock %}

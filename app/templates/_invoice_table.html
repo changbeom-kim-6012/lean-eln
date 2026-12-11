@@ -1,0 +1,45 @@
+<div class="table-wrap" style="margin-top: 12px">
+<table>
+  <thead><tr>{% if show_company %}<th>회사</th>{% endif %}<th>청구 월</th><th>금액 (부가세 포함)</th><th>납부 기한</th><th>상태</th><th>입금</th><th>세금계산서</th><th></th></tr></thead>
+  <tbody>
+  {% for i in invoices %}
+    <tr>
+      {% if show_company %}<td><a href="/super/companies/{{ i.company_id }}">{{ i.company.name }}</a></td>{% endif %}
+      <td>{{ i.period }}<div class="hint">{{ i.title }}</div></td>
+      <td>{{ won(i.total) }}<div class="hint">공급가 {{ won(i.amount) }} + 부가세 {{ won(i.vat) }}</div></td>
+      <td>{{ i.due_date }}{% if i.overdue_days(today) %}<div class="warn" style="font-size: 12px">{{ i.overdue_days(today) }}일 지남</div>{% endif %}</td>
+      <td>{% if i.status == 'paid' %}<span class="ok">입금 완료</span>{% elif i.status == 'void' %}<span class="muted">취소</span>{% else %}<span class="warn">미납</span>{% endif %}</td>
+      <td>
+        {% if i.status == 'paid' %}{{ i.paid_at }} · {{ won(i.paid_amount) }}<div class="hint">{{ i.payer_name }}</div>
+        {% elif i.status == 'unpaid' %}
+        <form method="post" action="/super/invoices/{{ i.id }}/paid" class="inv-form">
+          <input type="hidden" name="back" value="{{ back }}">
+          <input type="date" name="paid_at" value="{{ today }}" aria-label="입금일">
+          <input name="paid_amount" value="{{ i.total }}" inputmode="numeric" aria-label="입금액" size="9">
+          <input name="payer_name" placeholder="입금자명" size="8">
+          <button class="btn light small" type="submit">입금 확인</button>
+        </form>
+        {% endif %}
+      </td>
+      <td>
+        {% if i.tax_invoice_no %}{{ i.tax_invoice_no }}<div class="hint">{{ i.tax_invoice_date }}</div>
+        {% elif i.status != 'void' %}
+        <form method="post" action="/super/invoices/{{ i.id }}/tax" class="inv-form">
+          <input type="hidden" name="back" value="{{ back }}">
+          <input name="tax_invoice_no" placeholder="승인번호" size="12" required>
+          <input type="date" name="tax_invoice_date" value="{{ today }}" aria-label="발행일">
+          <button class="btn light small" type="submit">기록</button>
+        </form>
+        {% endif %}
+      </td>
+      <td>{% if i.status == 'unpaid' %}
+        <form method="post" action="/super/invoices/{{ i.id }}/void" class="inline" onsubmit="return confirm('이 청구서를 취소할까요?')">
+          <input type="hidden" name="back" value="{{ back }}"><button class="btn light small" type="submit">취소</button></form>{% endif %}</td>
+    </tr>
+  {% else %}
+    <tr><td colspan="8" class="muted">청구서가 없어요.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+<p class="hint">세금계산서는 홈택스 등에서 발행한 뒤 승인번호만 여기에 기록해요.</p>

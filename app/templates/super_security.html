@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}보안 · 수퍼관리자{% endblock %}
+{% block content %}
+<h1>수퍼관리자 · 보안</h1>
+{% include "_super_tabs.html" %}
+<div class="grid3">
+  <div class="card stat"><div class="label">최근 7일 로그인 실패</div><div class="value {{ 'warn' if fails }}">{{ fails | length }}건</div></div>
+  <div class="card stat"><div class="label">지금 잠긴 계정</div><div class="value {{ 'warn' if locked }}">{{ locked | length }}개</div></div>
+  <div class="card stat"><div class="label">OTP 안 쓰는 관리자</div><div class="value {{ 'warn' if no_otp_admins }}">{{ no_otp_admins | length }}명</div></div>
+</div>
+<section class="card">
+  <h2>OTP 안 쓰는 회사 관리자</h2>
+  <p class="hint">관리자 계정은 OTP를 켜도록 안내해 주세요. 외부에서 쓰는 회사는 "모든 구성원 OTP 필수"를 권해요.</p>
+  <table><tbody>
+  {% for p in no_otp_admins %}<tr><td>{{ p.company.name }}</td><td>{{ p.name }}</td><td>{{ p.email }}</td><td class="muted">마지막 로그인 {{ p.last_login_at | kst }}</td></tr>
+  {% else %}<tr><td class="muted">없어요.</td></tr>{% endfor %}
+  </tbody></table>
+</section>
+<section class="card">
+  <h2>로그인 실패가 많은 IP (최근 7일)</h2>
+  <table><tbody>
+  {% for ip, n in top_ips %}<tr><td class="mono">{{ ip or '-' }}</td><td>{{ n }}건</td></tr>{% else %}<tr><td class="muted">없어요.</td></tr>{% endfor %}
+  </tbody></table>
+</section>
+<section class="card">
+  <h2>잠긴 계정</h2>
+  <table><tbody>
+  {% for p in locked %}<tr><td>{{ p.name }}</td><td>{{ p.email }}</td><td>{{ p.locked_until | kst }}까지</td></tr>{% else %}<tr><td class="muted">없어요.</td></tr>{% endfor %}
+  </tbody></table>
+</section>
+<section class="card">
+  <h2>지금 로그인 중 (회사별)</h2>
+  <table><tbody>
+  {% for name, n in sessions %}<tr><td>{{ name }}</td><td>{{ n }}개</td></tr>{% else %}<tr><td class="muted">없어요.</td></tr>{% endfor %}
+  </tbody></table>
+</section>
+<section class="card">
+  <h2>최근 기록 50건</h2>
+  <div class="table-wrap"><table><tbody>
+  {% for l in recent %}<tr><td>{{ l.at | kst }}</td><td>{{ ACTION_LABEL.get(l.action, l.action) }}</td><td>{{ l.actor }}</td><td class="muted">{{ l.detail }}</td><td class="mono">{{ l.ip }}</td></tr>
+  {% else %}<tr><td class="muted">없어요.</td></tr>{% endfor %}
+  </tbody></table></div>
+</section>
+{% endblock %}

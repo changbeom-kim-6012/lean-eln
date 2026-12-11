@@ -10,13 +10,14 @@
 <div class="layout">
   <nav class="nav">
     <div class="brand">Lean ELN</div>
-    <div class="company">{{ me.company.name if me else '' }} · 5단계 시험판</div>
+    <div class="company">{{ me.company.name if me else '' }} · 6단계 시험판</div>
     <a href="/" class="{{ 'active' if active == 'home' }}">홈</a>
     <a href="/projects" class="{{ 'active' if active == 'projects' }}">프로젝트</a>
     <a href="/upload" class="{{ 'active' if active == 'upload' }}">기록 올리기</a>
     <a href="/inbox" class="{{ 'active' if active == 'inbox' }}">서명함</a>
     <a href="/archive" class="{{ 'active' if active == 'archive' }}">기록 보관함</a>
     <a href="/verify" class="{{ 'active' if active == 'verify' }}">파일 검증</a>
+    {% if me and me.is_super %}<a href="/super" class="{{ 'active' if active == 'super' }}" style="color: #F6C26B">수퍼관리자</a>{% endif %}
     {% if me and me.is_admin %}<a href="/settings/people" class="{{ 'active' if active == 'settings' }}">설정 · 구성원</a>{% endif %}
     {% if me %}
     <div class="me"><b>{{ me.name }}</b>{% if me.is_admin %} <span class="tag">관리자</span>{% endif %}<br>
@@ -25,6 +26,13 @@
     {% endif %}
   </nav>
   <main class="main">
+    {% if me and me.company.status != 'active' %}
+    <div class="box-warn"><b>회사 계정 상태: {{ me.company.status_label }}</b> ·
+      {% if me.company.status == 'grace' %}이용료 미납이 있어요. 모든 기능은 그대로 쓸 수 있어요.
+      {% elif me.company.status == 'readonly' %}지금은 열람·내려받기·내보내기만 할 수 있어요 (올리기·서명 중지).
+      {% else %}{{ me.company.terminate_on or '' }}에 해지될 예정이에요. 그 전에 프로젝트 화면의 "통째로 내보내기"로 자료를 받아 두세요.{% endif %}
+      {% if me.is_admin %}<a href="/settings/people#billing">청구 내역 보기</a>{% else %}회사 관리자에게 문의해 주세요.{% endif %}</div>
+    {% endif %}
     {% block content %}{% endblock %}
   </main>
 </div>

@@ -37,7 +37,7 @@ from .auth import LoginRedirect, admin_user, current_user
 from .db import Base, SessionLocal, engine, get_db
 from .models import (
     ROLE_HELP, ROLES, SIGN_KIND, SIGN_STATUS, Company, Person, Project, ProjectMember, Record,
-    LoginSession, Signature, Timestamp, utcnow,
+    COMPANY_STATUS, AuditLog, LoginSession, Signature, Timestamp, utcnow,
 )
 from .services import bundle as bundle_service
 from .services import excel, signing, tsverify
@@ -133,6 +133,40 @@ def startup() -> None:
             db.flush()
             _link_records_to_writers(db)
             db.flush()
+            _ensure_super_admin(db)
+            db.flush()
+
+
+def _ensure_super_admin(db: Session) -> None:
+    """수퍼관리자가 아무도 없으면, 첫 회사(운영사)의 첫 관리자를 수퍼관리자로 정해요."""
+    if db.scalar(select(Person.id).where(Person.is_super.is_(True)).limit(1)) is not None:
+        return
+    first = db.scalar(
+        select(Person).where(Person.is_admin.is_(True), Person.password_hash != "", Person.active.is_(True))
+        .order_by(Person.company_id, Person.id).limit(1)
+    )
+    if first is not None:
+        first.is_super = True
+
+
+def audit(db: Session, action: str, detail: str = "", *, person: Person | None = None,
+          company_id: int | None = None, actor: str = "", request: Request | None = None) -> None:
+    """중요한 일을 기록해요 (로그인, 수퍼관리자 작업 등)."""
+    db.add(AuditLog(
+        action=action, detail=detail[:2000],
+        person_id=person.id if person else None,
+        company_id=company_id if company_id is not None else (person.company_id if person else None),
+        actor=(actor or (f"{person.name} <{person.email}>" if person else ""))[:200],
+        ip=(request.client.host if request is not None and request.client else "")[:64],
+    ))
+
+
+def _require_writable(me: Person) -> None:
+    """회사가 읽기 전용·해지 예정이면 올리기·서명·새 프로젝트를 막아요 (열람·내보내기는 가능)."""
+    if not me.company.can_write:
+        raise HTTPException(
+            403, f"회사 계정이 '{me.company.status_label}' 상태라 지금은 열람·내려받기만 할 수 있어요. "
+                 "서비스 운영사에 문의해 주세요.")
 
 
 def _add_missing_columns(conn) -> None:
@@ -146,8 +180,22 @@ def _add_missing_columns(conn) -> None:
         conn.execute(text("ALTER TABLE records ADD COLUMN writer_member_id INTEGER REFERENCES project_members(id)"))
     # 5단계: 로그인용 칸
     new_cols = {
-        "companies": [("otp_required", "BOOLEAN NOT NULL DEFAULT FALSE")],
+        "companies": [
+            ("otp_required", "BOOLEAN NOT NULL DEFAULT FALSE"),
+            # 6단계: 수퍼관리자용
+            ("status", "VARCHAR(20) NOT NULL DEFAULT 'active'"),
+            ("status_note", "TEXT NOT NULL DEFAULT ''"),
+            ("status_changed_at", "TIMESTAMP WITH TIME ZONE"),
+            ("terminate_on", "DATE"),
+            ("monthly_fee", "INTEGER NOT NULL DEFAULT 0"),
+            ("business_no", "VARCHAR(20) NOT NULL DEFAULT ''"),
+            ("billing_name", "VARCHAR(100) NOT NULL DEFAULT ''"),
+            ("billing_email", "VARCHAR(200) NOT NULL DEFAULT ''"),
+            ("billing_phone", "VARCHAR(50) NOT NULL DEFAULT ''"),
+            ("admin_memo", "TEXT NOT NULL DEFAULT ''"),
+        ],
         "people": [
+            ("is_super", "BOOLEAN NOT NULL DEFAULT FALSE"),
             ("is_admin", "BOOLEAN NOT NULL DEFAULT FALSE"),
             ("password_hash", "VARCHAR(300) NOT NULL DEFAULT ''"),
             ("totp_secret", "VARCHAR(64) NOT NULL DEFAULT ''"),
@@ -308,6 +356,8 @@ def setup_submit(
     person.is_admin = True
     person.password_hash = auth.hash_password(password)
     db.flush()
+    _ensure_super_admin(db)   # 처음 설정한 사람(운영사 관리자)이 수퍼관리자가 돼요
+    audit(db, "setup", f"처음 설정: {company.name}", person=person, request=request)
     return _login_response(db, request, person, otp_ok=False)
 
 
@@ -335,13 +385,18 @@ def login_submit(
         return render(request, "login.html", next=next, email=email,
                       error=f"비밀번호를 여러 번 틀려서 잠시 잠겼어요. {auth.LOCK_MINUTES}분 뒤에 다시 해 주세요.")
     if person is None or not auth.verify_password(password, person.password_hash):
+        locked = False
         if person is not None:
             person.failed_logins += 1
             if person.failed_logins >= auth.MAX_FAILED_LOGINS:
                 person.locked_until = auth.now() + auth.timedelta(minutes=auth.LOCK_MINUTES)
                 person.failed_logins = 0
-            db.commit()
+                locked = True
+        audit(db, "login_lock" if locked else "login_fail", "비밀번호 틀림" if person else "없는 이메일",
+              person=person, actor=email if person is None else "", request=request)
+        db.commit()
         return render(request, "login.html", next=next, email=email, error=fail)
+    audit(db, "login_ok", "비밀번호 확인" + (" (OTP 대기)" if person.totp_enabled else ""), person=person, request=request)
     return _login_response(db, request, person, otp_ok=False, next_url=next)
 
 
@@ -366,6 +421,7 @@ def login_otp_submit(request: Request, code: str = Form(""), db: Session = Depen
         if person.failed_logins >= auth.MAX_FAILED_LOGINS:
             person.locked_until = auth.now() + auth.timedelta(minutes=auth.LOCK_MINUTES)
             person.failed_logins = 0
+        audit(db, "otp_fail", "OTP 틀림", person=person, request=request)
         db.commit()
         return render(request, "login_otp.html", error="인증 앱의 6자리 숫자가 맞지 않아요.")
     sess.otp_ok = True
@@ -566,7 +622,13 @@ def people_page(request: Request, msg: str = "", error: str = "", db: Session = 
         .options(selectinload(Person.memberships).selectinload(ProjectMember.project))
         .order_by(Person.active.desc(), Person.name)
     ).all()
-    return render(request, "people.html", active="settings", people=people, msg=msg, error=error)
+    from .models import Invoice
+
+    invoices = db.scalars(
+        select(Invoice).where(Invoice.company_id == company.id).order_by(Invoice.id.desc()).limit(36)
+    ).all()
+    return render(request, "people.html", active="settings", people=people, msg=msg, error=error,
+                  invoices=invoices)
 
 
 @app.post("/settings/people")
@@ -787,6 +849,7 @@ def projects(request: Request, error: str = "", db: Session = Depends(get_db), m
 @app.post("/projects")
 async def create_project(request: Request, db: Session = Depends(get_db), me: Person = Depends(admin_user)):
     """새 프로젝트. 화면의 구성원 목록에서 사람마다 role_<번호> 로 역할이 넘어와요."""
+    _require_writable(me)
     form = await request.form()
     name = str(form.get("name", "")).strip()
     if not name:
@@ -992,6 +1055,7 @@ def upload(
     db: Session = Depends(get_db), me: Person = Depends(current_user),
 ):
     company = me.company
+    _require_writable(me)
     project = _get_project(db, me, project_id)
     # 기록자 = 로그인한 나. 이 프로젝트의 연구책임자·참여연구원이어야 해요 (열람자는 못 올려요).
     writer = next((m for m in project.writers if m.person_id == me.id), None)
@@ -1249,6 +1313,7 @@ def sign_record(
     comment: str = Form(""),
     db: Session = Depends(get_db), me: Person = Depends(current_user),
 ):
+    _require_writable(me)
     record = _get_record(db, me, record_id)
     back = f"/records/{record_id}"
     if kind not in SIGN_KIND:
@@ -1386,3 +1451,7 @@ def verify(request: Request, file: UploadFile = File(...), db: Session = Depends
         result={"digest": digest, "record": record, "matched_as": matched_as, "name": file.filename,
                 "ts_checks": ts_checks, "sig_checks": sig_checks},
     )
+
+
+# 수퍼관리자 화면 (6단계) — 맨 끝에서 불러와요.
+from . import superadmin  # noqa: E402,F401

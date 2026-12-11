@@ -44,7 +44,7 @@
   </table>
   </div>
 
-  {% for kind, signers in [('write', can_write), ('review', can_review)] if signers %}
+  {% for kind, signers in [('write', can_write), ('review', can_review)] if signers and me.company.can_write %}
   <form class="sign-form" method="post" action="/records/{{ record.id }}/sign">
     <input type="hidden" name="kind" value="{{ kind }}">
     <div class="sign-title">{{ SIGN_KIND[kind] }} 하기</div>

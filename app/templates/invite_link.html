@@ -7,7 +7,7 @@
   <div class="box-info mono" id="link" style="font-size: 14px">{{ link }}</div>
   <div class="row" style="margin-top: 12px; justify-content: flex-start">
     <button class="btn" type="button" onclick="navigator.clipboard.writeText(document.getElementById('link').innerText); this.innerText='복사했어요'">링크 복사</button>
-    <a class="btn light" href="/settings/people">구성원 명부로</a>
+    <a class="btn light" href="{{ back_url or '/settings/people' }}">돌아가기</a>
   </div>
   <p class="hint">링크는 {{ days }}일 동안, 한 번만 쓸 수 있어요. 새 링크를 만들면 이전 링크는 못 써요. 이 링크는 다시 보여 주지 않으니 지금 복사해 주세요.</p>
 </section>

@@ -73,3 +73,6 @@ body.plain { display: flex; justify-content: center; padding: 48px 16px; }
 ol.steps { margin: 0 0 12px; padding-left: 20px; font-size: 14px; line-height: 1.7; }
 .tag { display: inline-block; font-size: 12px; padding: 2px 8px; border-radius: 10px; background: #EEF6F9; color: #17607A; font-weight: 700; }
 td.actions form { display: inline-block; margin: 0 4px 4px 0; }
+/* 6단계: 수퍼관리자 */
+.inv-form { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.inv-form input { padding: 5px 7px; font-size: 13px; }

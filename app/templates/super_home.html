@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}수퍼관리자 · Lean ELN{% endblock %}
+{% block content %}
+<h1>수퍼관리자 · 회사</h1>
+{% include "_super_tabs.html" %}
+<div class="grid3">
+  <div class="card stat"><div class="label">고객 회사</div><div class="value">{{ totals.companies }}곳</div></div>
+  <div class="card stat"><div class="label">기록 / 구성원</div><div class="value">{{ totals.records }}건 <span class="muted" style="font-size: 18px">/ {{ totals.people }}명</span></div></div>
+  <div class="card stat"><div class="label">미납 합계</div><div class="value {{ 'warn' if totals.unpaid }}">{{ won(totals.unpaid) }}</div><div class="hint">기한 지난 회사 {{ totals.overdue_companies }}곳</div></div>
+</div>
+<section class="card">
+  <h2>회사 목록</h2>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>회사</th><th>상태</th><th>구성원 (계정)</th><th>프로젝트 / 기록</th><th>저장량 (원본)</th><th>월 기본료</th><th>미납</th><th>권장 단계</th></tr></thead>
+    <tbody>
+    {% for r in rows %}{% set c = r.company %}
+      <tr>
+        <td><a href="/super/companies/{{ c.id }}"><b>{{ c.name }}</b></a><div class="hint">{{ r.admins | map(attribute='email') | join(', ') or '관리자 없음' }}</div></td>
+        <td>{% if c.status == 'active' %}<span class="ok">정상</span>{% else %}<span class="warn">{{ c.status_label }}</span>{% endif %}</td>
+        <td>{{ r.people }}명 ({{ r.accounts }})</td>
+        <td>{{ r.projects }} / {{ r.records }}</td>
+        <td>{{ r.storage_mb }}MB</td>
+        <td>{{ won(c.monthly_fee) }}</td>
+        <td>{% if r.unpaid %}<span class="warn">{{ won(r.unpaid) }}</span>{% if r.max_overdue %}<div class="hint">기한 {{ r.max_overdue }}일 지남</div>{% endif %}{% else %}-{% endif %}</td>
+        <td>{% if r.suggest != c.status %}<span class="warn">{{ COMPANY_STATUS[r.suggest] }}</span>{% else %}<span class="muted">-</span>{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  <p class="hint">권장 단계: 기한이 지나면 유예, 30일 지나면 읽기 전용, 60일 지나면 해지 예정을 권해요. 상태는 자동으로 바뀌지 않아요. 회사 화면에서 직접 바꿔 주세요.</p>
+</section>
+<section class="card">
+  <h2>고객 회사 추가</h2>
+  <form class="stack" method="post" action="/super/companies">
+    <div class="plans">
+      <label>회사 이름<input name="name" required></label>
+      <label>사업자등록번호 (선택)<input name="business_no" placeholder="000-00-00000"></label>
+    </div>
+    <div class="plans">
+      <label>관리자 이름<input name="admin_name" required></label>
+      <label>관리자 이메일 (로그인 아이디)<input type="email" name="admin_email" required></label>
+    </div>
+    <label style="max-width: 300px">월 기본료 (원, 부가세 별도)<input name="monthly_fee" inputmode="numeric" value="0"></label>
+    <div><button class="btn" type="submit">추가하고 초대 링크 만들기</button></div>
+  </form>
+</section>
+{% endblock %}

@@ -1,5 +1,26 @@
 {% extends "base.html" %}
-{% block title %}구성원 명부 · Lean ELN{% endblock %}
+{% block title %}구성원 명부 · Lean ELN<section class="card" id="billing">
+  <h2>이용 상태와 청구 내역</h2>
+  <div>계정 상태: <b>{{ me.company.status_label }}</b>{% if me.company.terminate_on %} · 해지 예정일 {{ me.company.terminate_on }}{% endif %}
+    {% if me.company.monthly_fee %} · 월 기본료 {{ '{:,}'.format(me.company.monthly_fee) }}원 (부가세 별도){% endif %}</div>
+  <div class="table-wrap" style="margin-top: 10px">
+  <table>
+    <thead><tr><th>청구 월</th><th>내용</th><th>금액 (부가세 포함)</th><th>납부 기한</th><th>상태</th><th>세금계산서</th></tr></thead>
+    <tbody>
+    {% for i in invoices %}
+      <tr>
+        <td>{{ i.period }}</td><td>{{ i.title }}</td><td>{{ '{:,}'.format(i.total) }}원</td><td>{{ i.due_date }}</td>
+        <td>{% if i.status == 'paid' %}<span class="ok">입금 완료</span> <span class="hint">{{ i.paid_at }}</span>{% elif i.status == 'void' %}<span class="muted">취소</span>{% else %}<span class="warn">미납</span>{% endif %}</td>
+        <td>{{ i.tax_invoice_no or '-' }}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="6" class="muted">청구 내역이 없어요.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+{% endblock %}
 {% block content %}
 <h1>설정 · 구성원 명부</h1>
 {% if msg %}<div class="box-ok">{{ msg }}</div>{% endif %}
@@ -96,6 +117,27 @@
       </tr>
     {% else %}
       <tr><td colspan="6" class="muted">아직 등록된 구성원이 없어요. 위에서 추가해 주세요.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+<section class="card" id="billing">
+  <h2>이용 상태와 청구 내역</h2>
+  <div>계정 상태: <b>{{ me.company.status_label }}</b>{% if me.company.terminate_on %} · 해지 예정일 {{ me.company.terminate_on }}{% endif %}
+    {% if me.company.monthly_fee %} · 월 기본료 {{ '{:,}'.format(me.company.monthly_fee) }}원 (부가세 별도){% endif %}</div>
+  <div class="table-wrap" style="margin-top: 10px">
+  <table>
+    <thead><tr><th>청구 월</th><th>내용</th><th>금액 (부가세 포함)</th><th>납부 기한</th><th>상태</th><th>세금계산서</th></tr></thead>
+    <tbody>
+    {% for i in invoices %}
+      <tr>
+        <td>{{ i.period }}</td><td>{{ i.title }}</td><td>{{ '{:,}'.format(i.total) }}원</td><td>{{ i.due_date }}</td>
+        <td>{% if i.status == 'paid' %}<span class="ok">입금 완료</span> <span class="hint">{{ i.paid_at }}</span>{% elif i.status == 'void' %}<span class="muted">취소</span>{% else %}<span class="warn">미납</span>{% endif %}</td>
+        <td>{{ i.tax_invoice_no or '-' }}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="6" class="muted">청구 내역이 없어요.</td></tr>
     {% endfor %}
     </tbody>
   </table>
