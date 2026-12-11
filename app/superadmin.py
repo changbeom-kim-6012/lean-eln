@@ -21,10 +21,10 @@ from sqlalchemy.orm import Session, selectinload
 from . import auth, config
 from .auth import super_user
 from .db import get_db
-from .main import _clean_email, app, audit, kst, render
+from .main import _clean_email, app, audit, change_credits, kst, paid_enabled, render
 from .models import (
-    COMPANY_STATUS, COMPANY_STATUS_HELP, INVOICE_STATUS, AuditLog, Company, Invoice, LoginSession, Person,
-    Project, Record, Timestamp, utcnow,
+    COMPANY_STATUS, COMPANY_STATUS_HELP, CREDIT_KIND, INVOICE_STATUS, AuditLog, Company, CreditLedger, Invoice,
+    LoginSession, Person, Project, Record, Timestamp, utcnow,
 )
 
 # 미납 며칠이면 어느 단계를 권할지
@@ -34,7 +34,7 @@ ACTION_LABEL = {
     "otp_fail": "OTP 실패", "super_company_new": "회사 추가", "super_company_edit": "회사 정보 수정",
     "super_status": "상태 변경", "super_invite": "관리자 링크 발급", "super_invoice_new": "청구서 발행",
     "super_invoice_paid": "입금 확인", "super_invoice_tax": "세금계산서 기록", "super_invoice_void": "청구서 취소",
-    "super_invoice_batch": "월 일괄 청구",
+    "super_invoice_batch": "월 일괄 청구", "super_credit": "크레딧 충전·조정",
 }
 
 
@@ -97,6 +97,7 @@ def company_rows(db: Session) -> list[dict]:
             "unpaid": sum(i.total for i in invoices),
             "max_overdue": max_overdue,
             "suggest": suggest_status(max_overdue),
+            "credits": c.credit_balance or 0,
         })
     return rows
 
@@ -168,8 +169,12 @@ def super_company(company_id: int, request: Request, msg: str = "", error: str =
     row = next(r for r in company_rows(db) if r["company"].id == c.id)
     invoices = db.scalars(select(Invoice).where(Invoice.company_id == c.id).order_by(Invoice.id.desc())).all()
     logs = db.scalars(select(AuditLog).where(AuditLog.company_id == c.id).order_by(AuditLog.id.desc()).limit(30)).all()
+    ledger = db.scalars(select(CreditLedger).where(CreditLedger.company_id == c.id)
+                        .order_by(CreditLedger.id.desc()).limit(30)).all()
     today = today_kst()
     return render(request, "super_company.html", active="super", c=c, row=row, invoices=invoices, logs=logs,
+                  ledger=ledger, CREDIT_KIND=CREDIT_KIND, credit_price=c.credit_price or config.CREDIT_PRICE,
+                  paid_enabled=paid_enabled(),
                   msg=msg, error=error, today=today, COMPANY_STATUS=COMPANY_STATUS,
                   COMPANY_STATUS_HELP=COMPANY_STATUS_HELP, won=won, ACTION_LABEL=ACTION_LABEL,
                   default_period=today.strftime("%Y-%m"), default_due=(today + timedelta(days=14)).isoformat())
@@ -180,7 +185,7 @@ def super_company_edit(
     company_id: int, request: Request,
     name: str = Form(""), monthly_fee: str = Form("0"), business_no: str = Form(""),
     billing_name: str = Form(""), billing_email: str = Form(""), billing_phone: str = Form(""),
-    admin_memo: str = Form(""),
+    admin_memo: str = Form(""), credit_price: str = Form("0"),
     db: Session = Depends(get_db), me: Person = Depends(super_user),
 ):
     c = _company(db, company_id)
@@ -194,6 +199,7 @@ def super_company_edit(
     c.monthly_fee, c.business_no = _int(monthly_fee), business_no.strip()[:20]
     c.billing_name, c.billing_email, c.billing_phone = billing_name.strip()[:100], billing_email, billing_phone.strip()[:50]
     c.admin_memo = admin_memo.strip()
+    c.credit_price = _int(credit_price)
     audit(db, "super_company_edit", f"월 기본료 {won(c.monthly_fee)}", person=me, company_id=c.id, request=request)
     db.commit()
     return _back(url, "회사 정보를 저장했어요.")
@@ -307,6 +313,11 @@ def super_invoice_paid(
     inv.status, inv.paid_at = "paid", _date(paid_at) or today_kst()
     inv.paid_amount, inv.payer_name = _int(paid_amount, inv.total), payer_name.strip()[:100]
     note = "" if inv.paid_amount == inv.total else f" (청구액 {won(inv.total)}과 다름)"
+    if inv.credits and not inv.credits_granted:
+        change_credits(db, inv.company, inv.credits, "charge", f"충전 청구서 {inv.period} 입금 확인",
+                       actor=f"{me.name} <{me.email}>", invoice_id=inv.id)
+        inv.credits_granted = True
+        note += f" 크레딧 {inv.credits}건을 지급했어요."
     audit(db, "super_invoice_paid", f"{inv.period} {won(inv.paid_amount)} {inv.payer_name}{note}", person=me,
           company_id=inv.company_id, request=request)
     db.commit()
@@ -358,6 +369,46 @@ def super_invoices(request: Request, status: str = "", period: str = "", msg: st
                         "paid": sum(i.paid_amount for i in invoices if i.status == "paid")})
 
 
+# ---------- 크레딧 ----------
+@app.post("/super/companies/{company_id}/credits")
+def super_credit(
+    company_id: int, request: Request,
+    credits: str = Form(""), mode: str = Form("invoice"), unit_price: str = Form(""), reason: str = Form(""),
+    db: Session = Depends(get_db), me: Person = Depends(super_user),
+):
+    """크레딧 충전.
+    mode=invoice : 충전 청구서를 만들고, 입금 확인할 때 크레딧을 지급해요 (기본)
+    mode=now     : 바로 지급 (이미 입금받았거나 무상 제공)
+    mode=adjust  : 늘리거나 줄이기 (음수 가능, 사유 필수)
+    """
+    c = _company(db, company_id)
+    url = f"/super/companies/{c.id}"
+    n = _int(credits)
+    actor = f"{me.name} <{me.email}>"
+    if mode == "adjust":
+        if n == 0 or not reason.strip():
+            return _back(url, "조정할 건수(+/-)와 사유를 넣어 주세요.", error=True)
+        if (c.credit_balance or 0) + n < 0:
+            return _back(url, "크레딧이 0보다 적어질 수는 없어요.", error=True)
+        change_credits(db, c, n, "adjust", reason.strip(), actor=actor)
+        msg = f"크레딧을 {n:+d}건 조정했어요."
+    elif n <= 0:
+        return _back(url, "충전할 건수를 넣어 주세요.", error=True)
+    elif mode == "now":
+        change_credits(db, c, n, "charge", reason.strip() or "바로 지급", actor=actor)
+        msg = f"크레딧 {n}건을 바로 지급했어요."
+    else:
+        price = _int(unit_price, c.credit_price or config.CREDIT_PRICE)
+        inv = Invoice(company_id=c.id, period=today_kst().strftime("%Y-%m"), title=f"크레딧 {n}건 충전",
+                      amount=n * price, vat=round(n * price * 0.1), due_date=today_kst() + timedelta(days=14),
+                      credits=n, memo=f"건당 {won(price)}")
+        db.add(inv)
+        msg = f"크레딧 {n}건 충전 청구서를 만들었어요 ({won(inv.amount + inv.vat)}). 입금 확인하면 지급돼요."
+    audit(db, "super_credit", msg, person=me, company_id=c.id, request=request)
+    db.commit()
+    return _back(url, msg)
+
+
 # ---------- 보안 ----------
 @app.get("/super/security")
 def super_security(request: Request, db: Session = Depends(get_db), me: Person = Depends(super_user)):
@@ -401,6 +452,8 @@ def super_system(request: Request, db: Session = Depends(get_db), me: Person = D
     checks.append(("문서 변환기 (LibreOffice)", bool(soffice), soffice or "없음 — 한글·워드 PDF 변환이 안 돼요"))
     pdftotext = shutil.which("pdftotext")
     checks.append(("PDF 글자 추출 (누락 검사)", bool(pdftotext), pdftotext or "없음 — 대신 느린 방식을 써요"))
+    checks.append(("유료 시간 증명 서버", paid_enabled(),
+                   ", ".join(config.PAID_TSA_URLS) if paid_enabled() else "설정 안 됨 — 업체 계약 후 .env 의 PAID_TSA_URLS 에 넣으면 유료 건이 켜져요"))
     try:
         du = shutil.disk_usage(config.DATA_DIR)
         free_pct = du.free / du.total * 100

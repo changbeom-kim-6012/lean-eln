@@ -37,12 +37,13 @@ from .auth import LoginRedirect, admin_user, current_user
 from .db import Base, SessionLocal, engine, get_db
 from .models import (
     ROLE_HELP, ROLES, SIGN_KIND, SIGN_STATUS, Company, Person, Project, ProjectMember, Record,
-    COMPANY_STATUS, AuditLog, LoginSession, Signature, Timestamp, utcnow,
+    COMPANY_STATUS, AuditLog, CreditLedger, LoginSession, Signature, Timestamp, utcnow,
 )
 from .services import bundle as bundle_service
 from .services import excel, signing, tsverify
 from .services import export as export_service
 from .services.timestamp import request_all as _request_all_timestamps
+from .services.timestamp import request_paid as _request_paid_timestamps
 from .services.hashing import sha256_file
 
 APP_DIR = Path(__file__).parent
@@ -110,6 +111,8 @@ templates.env.globals["SIGN_KIND"] = SIGN_KIND
 
 # 서명에 시간 증명을 받는 함수 (시험할 때 가짜로 바꿔 끼울 수 있게 따로 둠)
 sign_timestamps = _request_all_timestamps
+# 유료 건에 쓰는 유료 서버 요청 함수 (시험할 때 가짜로 바꿔 끼울 수 있게)
+paid_timestamps = _request_paid_timestamps
 
 
 def startup() -> None:
@@ -161,6 +164,25 @@ def audit(db: Session, action: str, detail: str = "", *, person: Person | None =
     ))
 
 
+def change_credits(db: Session, company: Company, delta: int, kind: str, reason: str, *,
+                   actor: str = "", record_id: int | None = None, invoice_id: int | None = None) -> None:
+    """크레딧을 늘리거나 줄이고, 내역을 한 줄 남겨요."""
+    if conn_is_pg(db):
+        db.execute(select(Company.id).where(Company.id == company.id).with_for_update())
+        db.refresh(company)
+    company.credit_balance = (company.credit_balance or 0) + delta
+    db.add(CreditLedger(company_id=company.id, delta=delta, balance_after=company.credit_balance, kind=kind,
+                        reason=reason[:300], actor=actor[:200], record_id=record_id, invoice_id=invoice_id))
+
+
+def conn_is_pg(db: Session) -> bool:
+    return db.bind is not None and db.bind.dialect.name == "postgresql"
+
+
+def paid_enabled() -> bool:
+    return bool(config.PAID_TSA_URLS)
+
+
 def _require_writable(me: Person) -> None:
     """회사가 읽기 전용·해지 예정이면 올리기·서명·새 프로젝트를 막아요 (열람·내보내기는 가능)."""
     if not me.company.can_write:
@@ -193,6 +215,14 @@ def _add_missing_columns(conn) -> None:
             ("billing_email", "VARCHAR(200) NOT NULL DEFAULT ''"),
             ("billing_phone", "VARCHAR(50) NOT NULL DEFAULT ''"),
             ("admin_memo", "TEXT NOT NULL DEFAULT ''"),
+            # 7단계: 크레딧
+            ("credit_balance", "INTEGER NOT NULL DEFAULT 0"),
+            ("credit_price", "INTEGER NOT NULL DEFAULT 0"),
+        ],
+        "timestamps": [("paid", "BOOLEAN NOT NULL DEFAULT FALSE")],
+        "invoices": [
+            ("credits", "INTEGER NOT NULL DEFAULT 0"),
+            ("credits_granted", "BOOLEAN NOT NULL DEFAULT FALSE"),
         ],
         "people": [
             ("is_super", "BOOLEAN NOT NULL DEFAULT FALSE"),
@@ -627,8 +657,14 @@ def people_page(request: Request, msg: str = "", error: str = "", db: Session = 
     invoices = db.scalars(
         select(Invoice).where(Invoice.company_id == company.id).order_by(Invoice.id.desc()).limit(36)
     ).all()
+    ledger = db.scalars(
+        select(CreditLedger).where(CreditLedger.company_id == company.id).order_by(CreditLedger.id.desc()).limit(50)
+    ).all()
+    from .models import CREDIT_KIND
+
     return render(request, "people.html", active="settings", people=people, msg=msg, error=error,
-                  invoices=invoices)
+                  invoices=invoices, ledger=ledger, CREDIT_KIND=CREDIT_KIND,
+                  credit_price=company.credit_price or config.CREDIT_PRICE, paid_enabled=paid_enabled())
 
 
 @app.post("/settings/people")
@@ -1029,7 +1065,8 @@ def upload_form(request: Request, project_id: int | None = None, db: Session = D
     ).all()
     # 내가 연구책임자·참여연구원으로 참여 중인 프로젝트에만 올릴 수 있어요.
     rows = [p for p in rows if any(m.person_id == me.id for m in p.writers)]
-    return render(request, "upload.html", active="upload", projects=rows, selected_id=project_id)
+    return render(request, "upload.html", active="upload", projects=rows, selected_id=project_id,
+                  paid_enabled=paid_enabled(), credit_balance=company.credit_balance or 0)
 
 
 def _save_upload(upload: UploadFile, folder: Path, name: str) -> Path:
@@ -1065,6 +1102,11 @@ def upload(
     if not file.filename:
         raise HTTPException(400, "파일을 골라 주세요.")
     plan = "paid" if plan == "paid" else "free"
+    if plan == "paid":
+        if not paid_enabled():
+            raise HTTPException(400, "유료 시간 증명은 아직 준비 중이에요. 무료로 올려 주세요.")
+        if (company.credit_balance or 0) < 1:
+            raise HTTPException(400, "크레딧이 없어요. 관리자에게 충전을 요청하거나 무료로 올려 주세요.")
 
     with tempfile.TemporaryDirectory() as tmp:
         tmpdir = Path(tmp)
@@ -1086,6 +1128,7 @@ def upload(
                 "memo": memo.strip(),
                 "plan": plan,
             },
+            extra_timestamps=paid_timestamps if plan == "paid" else None,
         )
 
     record = Record(
@@ -1117,9 +1160,18 @@ def upload(
                 gen_time=t.gen_time,
                 token_file=f"tsa_{i}.tsr" if t.ok else "",
                 error=t.error,
+                paid=getattr(t, "paid", False),
             )
         )
     db.flush()
+    if plan == "paid":
+        # 유료 서버에서 증명을 받았을 때만 크레딧 1건을 써요. 실패하면 쓰지 않아요.
+        if any(getattr(t, "paid", False) and t.ok for t in result.timestamps):
+            change_credits(db, company, -1, "use", f"유료 시간 증명: {record.original_name}",
+                           actor=f"{me.name} <{me.email}>", record_id=record.id)
+        else:
+            record.plan = "free"
+            record.memo = (record.memo + " " if record.memo else "") + "(유료 증명 실패로 무료 처리, 크레딧 차감 없음)"
     if sign_now:
         # 올리면서 바로 기록자 서명
         _add_signature(db, record, project, writer, "write", comment="")
@@ -1201,7 +1253,7 @@ def download_original(record_id: int, db: Session = Depends(get_db), me: Person 
 def download_pdf(record_id: int, db: Session = Depends(get_db), me: Person = Depends(current_user)):
     record = _get_record(db, me, record_id)
     if record.pdf_source == "original":
-        return download_original(record_id, db)
+        return download_original(record_id, db, me)
     path = _stored(record, "bundle.pdf")
     return FileResponse(path, filename=record.pdf_name, media_type="application/pdf")
 

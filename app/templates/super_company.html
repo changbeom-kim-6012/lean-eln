@@ -44,6 +44,30 @@
 </section>
 
 <section class="card">
+  <h2>크레딧 · 남은 {{ c.credit_balance or 0 }}건 <span class="hint">(1건 {{ won(credit_price) }}{{ '' if paid_enabled else ' · 유료 서버 미설정' }})</span></h2>
+  <form class="add-member" method="post" action="/super/companies/{{ c.id }}/credits" style="grid-template-columns: .8fr 1.4fr .9fr 1.4fr auto">
+    <label>건수<input name="credits" inputmode="numeric" placeholder="예: 100 / 조정은 -5"></label>
+    <label>방식
+      <select name="mode">
+        <option value="invoice">충전 청구서 → 입금 확인 때 지급</option>
+        <option value="now">바로 지급 (입금받음·무상)</option>
+        <option value="adjust">조정 (+/-, 사유 필수)</option>
+      </select></label>
+    <label>건당 단가 (원)<input name="unit_price" inputmode="numeric" value="{{ credit_price }}"></label>
+    <label>사유 (선택)<input name="reason" placeholder="예: 시험 운영 무상 제공"></label>
+    <button class="btn" type="submit">실행</button>
+  </form>
+  <div class="table-wrap" style="margin-top: 10px">
+  <table>
+    <tbody>
+    {% for l in ledger %}<tr><td>{{ l.at | kst }}</td><td>{{ CREDIT_KIND.get(l.kind, l.kind) }}</td><td>{{ '%+d' % l.delta }}</td><td>잔액 {{ l.balance_after }}</td><td class="muted">{{ l.reason }}</td><td class="muted">{{ l.actor }}</td></tr>
+    {% else %}<tr><td class="muted">크레딧 내역이 없어요.</td></tr>{% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section class="card">
   <h2>회사 관리자</h2>
   <table>
     <tbody>
@@ -68,7 +92,11 @@
     </div>
     <div class="plans">
       <label>월 기본료 (원, 부가세 별도)<input name="monthly_fee" inputmode="numeric" value="{{ c.monthly_fee }}"></label>
+      <label>크레딧 1건 단가 (원, 0이면 기본값)<input name="credit_price" inputmode="numeric" value="{{ c.credit_price }}"></label>
+    </div>
+    <div class="plans">
       <label>청구 담당자<input name="billing_name" value="{{ c.billing_name }}"></label>
+      <span></span>
     </div>
     <div class="plans">
       <label>청구 이메일 (세금계산서 받는 곳)<input type="email" name="billing_email" value="{{ c.billing_email }}"></label>

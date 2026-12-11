@@ -89,7 +89,7 @@
     <tbody>
     {% for t in record.timestamps %}
       <tr>
-        <td>{{ t.tsa_url }}</td>
+        <td>{{ t.tsa_url }}{% if t.paid %} <span class="tag">유료</span>{% endif %}</td>
         <td>{% if t.status == 'granted' %}<span class="ok">확인</span>{% else %}<span class="warn">실패</span><div class="hint">{{ t.error }}</div>{% endif %}</td>
         <td>{{ t.gen_time | kst }}</td>
         <td>{% set c = ts_checks.get(t.id) %}
@@ -117,7 +117,7 @@
 
 <section class="card">
   <h2>기타</h2>
-  <div>시간 증명 방식: {{ '유료 (인증기관 연동 예정)' if record.plan == 'paid' else '무료' }}</div>
+  <div>시간 증명 방식: {{ '유료 (크레딧 1건 사용)' if record.plan == 'paid' else '무료' }}</div>
   <div>메모: {{ record.memo or '-' }}</div>
 </section>
 {% endblock %}

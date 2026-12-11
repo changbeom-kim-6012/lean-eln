@@ -12,7 +12,7 @@
   <h2>회사 목록</h2>
   <div class="table-wrap">
   <table>
-    <thead><tr><th>회사</th><th>상태</th><th>구성원 (계정)</th><th>프로젝트 / 기록</th><th>저장량 (원본)</th><th>월 기본료</th><th>미납</th><th>권장 단계</th></tr></thead>
+    <thead><tr><th>회사</th><th>상태</th><th>구성원 (계정)</th><th>프로젝트 / 기록</th><th>저장량 (원본)</th><th>월 기본료</th><th>크레딧</th><th>미납</th><th>권장 단계</th></tr></thead>
     <tbody>
     {% for r in rows %}{% set c = r.company %}
       <tr>
@@ -22,6 +22,7 @@
         <td>{{ r.projects }} / {{ r.records }}</td>
         <td>{{ r.storage_mb }}MB</td>
         <td>{{ won(c.monthly_fee) }}</td>
+        <td>{{ r.credits }}건</td>
         <td>{% if r.unpaid %}<span class="warn">{{ won(r.unpaid) }}</span>{% if r.max_overdue %}<div class="hint">기한 {{ r.max_overdue }}일 지남</div>{% endif %}{% else %}-{% endif %}</td>
         <td>{% if r.suggest != c.status %}<span class="warn">{{ COMPANY_STATUS[r.suggest] }}</span>{% else %}<span class="muted">-</span>{% endif %}</td>
       </tr>

@@ -4,7 +4,8 @@ import tempfile
 from datetime import datetime, timezone
 
 _TMP = tempfile.mkdtemp(prefix="lean_eln_test_")
-os.environ["DATABASE_URL"] = f"sqlite:///{_TMP}/test.db"
+# TEST_DATABASE_URL 을 주면 PostgreSQL로도 시험할 수 있어요.
+os.environ["DATABASE_URL"] = os.environ.get("TEST_DATABASE_URL", f"sqlite:///{_TMP}/test.db")
 os.environ["DATA_DIR"] = f"{_TMP}/files"
 os.environ["TSA_URLS"] = "https://tsa-one.example,https://tsa-two.example"
 

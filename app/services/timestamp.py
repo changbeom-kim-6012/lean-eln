@@ -20,6 +20,7 @@ class TimestampResult:
     token: bytes = b""
     gen_time: datetime | None = None
     error: str = ""
+    paid: bool = False  # 유료 서버에서 받은 것
 
 
 def build_request(digest_hex: str) -> bytes:
@@ -55,11 +56,12 @@ def parse_response(data: bytes, digest_hex: str) -> tuple[bytes, datetime]:
     return token.dump(), tst_info["gen_time"].native
 
 
-def request_timestamp(tsa_url: str, digest_hex: str, client: httpx.Client | None = None) -> TimestampResult:
+def request_timestamp(tsa_url: str, digest_hex: str, client: httpx.Client | None = None,
+                      auth: tuple[str, str] | None = None) -> TimestampResult:
     try:
         body = build_request(digest_hex)
         own = client is None
-        client = client or httpx.Client(timeout=config.TSA_TIMEOUT, follow_redirects=True)
+        client = client or httpx.Client(timeout=config.TSA_TIMEOUT, follow_redirects=True, auth=auth)
         try:
             r = client.post(
                 tsa_url, content=body, headers={"Content-Type": "application/timestamp-query"}
@@ -87,6 +89,20 @@ def request_all(digest_hex: str, request=None) -> list[TimestampResult]:
         if url in config.TSA_URLS:
             continue
         results.append(request(url, digest_hex))
+    return results
+
+
+def request_paid(digest_hex: str, request=None) -> list[TimestampResult]:
+    """유료 타임스탬프 서버에 요청해요. 한 곳에서 성공하면 멈춰요. (실패도 기록으로 돌려줘요)"""
+    auth = (config.PAID_TSA_USER, config.PAID_TSA_PASSWORD) if config.PAID_TSA_USER else None
+    request = request or (lambda url, d: request_timestamp(url, d, auth=auth))
+    results = []
+    for url in config.PAID_TSA_URLS:
+        r = request(url, digest_hex)
+        r.paid = True
+        results.append(r)
+        if r.ok:
+            break
     return results
 
 

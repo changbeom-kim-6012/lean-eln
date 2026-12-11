@@ -44,6 +44,9 @@ class Company(Base):
     billing_email: Mapped[str] = mapped_column(String(200), default="")
     billing_phone: Mapped[str] = mapped_column(String(50), default="")
     admin_memo: Mapped[str] = mapped_column(Text, default="")  # 수퍼관리자만 보는 메모
+    # ----- 7단계: 크레딧 -----
+    credit_balance: Mapped[int] = mapped_column(Integer, default=0)  # 남은 크레딧 (유료 건 수)
+    credit_price: Mapped[int] = mapped_column(Integer, default=0)  # 1건 단가 (원, 0이면 기본값)
 
     @property
     def can_write(self) -> bool:
@@ -301,6 +304,7 @@ class Timestamp(Base):
     gen_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     token_file: Mapped[str] = mapped_column(String(300), default="")
     error: Mapped[str] = mapped_column(Text, default="")
+    paid: Mapped[bool] = mapped_column(Boolean, default=False)  # 유료 서버 증명
 
     record: Mapped[Record] = relationship(back_populates="timestamps")
 
@@ -357,6 +361,8 @@ class Invoice(Base):
     tax_invoice_no: Mapped[str] = mapped_column(String(50), default="")  # 세금계산서 승인번호
     tax_invoice_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     memo: Mapped[str] = mapped_column(Text, default="")
+    credits: Mapped[int] = mapped_column(Integer, default=0)  # 입금 확인 때 지급할 크레딧 (충전 청구서)
+    credits_granted: Mapped[bool] = mapped_column(Boolean, default=False)
 
     company: Mapped[Company] = relationship()
 
@@ -387,3 +393,23 @@ class AuditLog(Base):
     action: Mapped[str] = mapped_column(String(50), index=True)  # login_ok, login_fail, super_status ...
     detail: Mapped[str] = mapped_column(Text, default="")
     ip: Mapped[str] = mapped_column(String(64), default="")
+
+
+class CreditLedger(Base):
+    """크레딧 사용·충전·환불 내역. 고치거나 지우지 않아요."""
+
+    __tablename__ = "credit_ledger"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey("companies.id"), index=True)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    delta: Mapped[int] = mapped_column(Integer)  # +충전 / -사용
+    balance_after: Mapped[int] = mapped_column(Integer)
+    kind: Mapped[str] = mapped_column(String(20))  # charge / use / refund / adjust
+    reason: Mapped[str] = mapped_column(String(300), default="")
+    record_id: Mapped[int | None] = mapped_column(ForeignKey("records.id"), nullable=True)
+    invoice_id: Mapped[int | None] = mapped_column(ForeignKey("invoices.id"), nullable=True)
+    actor: Mapped[str] = mapped_column(String(200), default="")
+
+
+CREDIT_KIND = {"charge": "충전", "use": "사용", "refund": "환불", "adjust": "조정"}

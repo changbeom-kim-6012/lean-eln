@@ -555,3 +555,113 @@ def test_login_failures_are_logged(client):
     s = super_browser(client)
     page = s.get("/super/security").text
     assert "nobody@nowhere.kr" in page
+
+
+def test_credits_paid_upload(client, monkeypatch):
+    from app import config
+    from app.services.timestamp import TimestampResult, parse_response
+    from tests.conftest import make_fake_tsa_response
+
+    s = super_browser(client)
+    page = s.post("/super/companies", data={"name": "크레딧고객", "admin_name": "크관리",
+                                            "admin_email": "boss@credit.kr"}).text
+    cust = new_browser()
+    cust.post(re.search(r"/invite/[A-Za-z0-9_\-]+", page).group(0), data={"password": PW, "password2": PW})
+    pid = make_project(cust, "크레딧과제", 크관리="leader")
+    from app.db import SessionLocal
+    from app.models import Company, Invoice, Record
+    with SessionLocal() as db:
+        cid = db.query(Company).filter_by(name="크레딧고객").one().id
+
+    # 유료 서버가 설정 안 되어 있으면 유료 선택이 꺼지고, 보내도 거절돼요
+    assert "준비 중" in cust.get("/upload").text
+    r = cust.post("/upload", data={"project_id": pid, "plan": "paid"}, files={"file": ("a.txt", b"x")})
+    assert r.status_code == 400
+
+    # 유료 서버 설정 (가짜)
+    paid_ok = {"value": True}
+
+    def fake_paid(digest):
+        if not paid_ok["value"]:
+            return [TimestampResult("https://paid-tsa.example", False, error="거절", paid=True)]
+        token, t = parse_response(make_fake_tsa_response(digest), digest)
+        return [TimestampResult("https://paid-tsa.example", True, token, t, paid=True)]
+
+    monkeypatch.setattr(config, "PAID_TSA_URLS", ["https://paid-tsa.example"])
+    monkeypatch.setattr(main, "paid_timestamps", fake_paid)
+
+    # 크레딧이 없으면 거절
+    r = cust.post("/upload", data={"project_id": pid, "plan": "paid"}, files={"file": ("a.txt", b"x")})
+    assert r.status_code == 400 and "크레딧이 없어요" in r.text
+
+    # 충전 청구서 → 입금 확인 → 지급
+    r = s.post(f"/super/companies/{cid}/credits", data={"credits": "10", "mode": "invoice", "unit_price": "500"})
+    assert "5,500원" in r.text   # 10건 × 500원 + 부가세
+    with SessionLocal() as db:
+        inv = db.query(Invoice).filter_by(company_id=cid, credits=10).one()
+    r = s.post(f"/super/invoices/{inv.id}/paid", data={"paid_amount": "5500"})
+    assert "크레딧 10건을 지급했어요" in r.text
+    s.post(f"/super/invoices/{inv.id}/paid", data={"paid_amount": "5500"})   # 두 번 눌러도 한 번만 지급
+    with SessionLocal() as db:
+        assert db.get(Company, cid).credit_balance == 10
+
+    # 유료로 올리면 1건 차감 + 유료 증명 표시
+    rid = upload_file_plan(cust, pid, "유료기록.txt", "paid")
+    page = cust.get(f"/records/{rid}").text
+    assert "유료" in page and "paid-tsa.example" in page
+    with SessionLocal() as db:
+        assert db.get(Company, cid).credit_balance == 9
+        assert db.get(Record, rid).plan == "paid"
+
+    # 유료 서버가 실패하면 차감 없이 무료로 처리
+    paid_ok["value"] = False
+    rid2 = upload_file_plan(cust, pid, "실패기록.txt", "paid")
+    with SessionLocal() as db:
+        assert db.get(Company, cid).credit_balance == 9
+        assert db.get(Record, rid2).plan == "free"
+
+    # 회사 관리자 화면에 잔액과 내역
+    page = cust.get("/settings/people").text
+    assert "남은 크레딧" in page and "유료 시간 증명: 유료기록.txt" in page
+
+    # 조정: 0보다 적게는 못 해요, 사유 필수
+    assert "사유" in s.post(f"/super/companies/{cid}/credits", data={"credits": "-1", "mode": "adjust"}).text
+    assert "0보다 적어질" in s.post(f"/super/companies/{cid}/credits",
+                                   data={"credits": "-100", "mode": "adjust", "reason": "x"}).text
+    assert "바로 지급" in s.post(f"/super/companies/{cid}/credits", data={"credits": "5", "mode": "now"}).text
+    with SessionLocal() as db:
+        assert db.get(Company, cid).credit_balance == 14
+
+
+def upload_file_plan(c, pid, name, plan):
+    r = c.post("/upload", data={"project_id": pid, "plan": plan}, files={"file": (name, "내용".encode())},
+               follow_redirects=False)
+    assert r.status_code == 303, r.text
+    return int(r.headers["location"].split("/")[2].split("?")[0])
+
+
+def test_html_is_escaped(client):
+    """메모·파일명에 넣은 글자가 화면에서 코드로 실행되지 않아요 (XSS 방지)."""
+    pid = make_project(client, "<b>굵게</b>과제", 관리자="leader")
+    r = client.post("/upload", data={"project_id": pid, "memo": "<script>alert(1)</script>"},
+                    files={"file": ("<img src=x onerror=alert(1)>.txt", b"x")}, follow_redirects=False)
+    rid = int(r.headers["location"].split("/")[2].split("?")[0])
+    page = client.get(f"/records/{rid}").text
+    assert "<script>alert(1)</script>" not in page and "&lt;script&gt;" in page
+    assert "<img src=x" not in page
+    assert "<b>굵게</b>" not in client.get("/projects").text
+
+
+def test_pdf_original_download(client):
+    """원본이 PDF인 기록의 'PDF 보기'도 잘 열려요."""
+    from pypdf import PdfWriter
+    buf = io.BytesIO()
+    w = PdfWriter()
+    w.add_blank_page(width=200, height=200)
+    w.write(buf)
+    pid = make_project(client, "PDF과제", 관리자="leader")
+    r = client.post("/upload", data={"project_id": pid}, files={"file": ("문서.pdf", buf.getvalue())},
+                    follow_redirects=False)
+    rid = int(r.headers["location"].split("/")[2].split("?")[0])
+    r = client.get(f"/records/{rid}/pdf")
+    assert r.status_code == 200 and r.content == buf.getvalue()

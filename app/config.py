@@ -33,6 +33,14 @@ TSA_BACKUP_URLS = [
 # 목표: 서로 다른 서버 몇 곳에서 시간 증명을 받을지
 TSA_TARGET = int(os.environ.get("TSA_TARGET", "2"))
 
+# ----- 7단계: 유료 시간 증명 (크레딧 1건 사용) -----
+# 국내 인증기관 등 유료 타임스탬프 서버 주소 (계약 후 입력). 비어 있으면 화면에서 유료 선택이 꺼져요.
+PAID_TSA_URLS = [u.strip() for u in os.environ.get("PAID_TSA_URLS", "").split(",") if u.strip()]
+PAID_TSA_USER = os.environ.get("PAID_TSA_USER", "")
+PAID_TSA_PASSWORD = os.environ.get("PAID_TSA_PASSWORD", "")
+# 크레딧 1건 기본 단가 (원, 부가세 별도). 회사마다 수퍼관리자가 바꿀 수 있어요.
+CREDIT_PRICE = int(os.environ.get("CREDIT_PRICE", "500"))
+
 # 타임스탬프 서버 응답을 기다리는 최대 시간(초)
 TSA_TIMEOUT = float(os.environ.get("TSA_TIMEOUT", "15"))
 

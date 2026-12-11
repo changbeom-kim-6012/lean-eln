@@ -50,6 +50,7 @@ def create_bundle(
     user_pdf_path: Path | None,
     meta: dict,
     get_timestamps=timestamp.request_all,
+    extra_timestamps=None,
 ) -> BundleResult:
     ext = Path(original_name).suffix.lower()
     now = datetime.now(timezone.utc)
@@ -150,7 +151,9 @@ def create_bundle(
     res.bundle_sha256 = sha256_bytes(manifest_bytes)
 
     # 6. 타임스탬프
-    results = get_timestamps(res.bundle_sha256)
+    results = list(get_timestamps(res.bundle_sha256))
+    if extra_timestamps is not None:   # 유료 건: 유료 서버 증명을 더 받아요
+        results += list(extra_timestamps(res.bundle_sha256))
     for i, t in enumerate(results, start=1):
         if t.ok:
             (folder / f"tsa_{i}.tsr").write_bytes(t.token)

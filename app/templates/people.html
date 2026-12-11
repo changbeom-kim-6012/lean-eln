@@ -1,5 +1,22 @@
 {% extends "base.html" %}
-{% block title %}구성원 명부 · Lean ELN<section class="card" id="billing">
+{% block title %}구성원 명부 · Lean ELN<section class="card" id="credits">
+  <h2>크레딧 (유료 시간 증명)</h2>
+  <div>남은 크레딧 <b style="font-size: 20px">{{ me.company.credit_balance or 0 }}</b>건 · 1건 {{ '{:,}'.format(credit_price) }}원 (부가세 별도)
+    {% if not paid_enabled %}<span class="hint">· 유료 인증기관 연결 준비 중</span>{% endif %}</div>
+  <p class="hint">기록을 올릴 때 "유료"를 고르면 1건씩 써요. 충전은 서비스 운영사에 요청해 주세요 (청구서가 오고, 입금이 확인되면 충전돼요).</p>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>시각</th><th>구분</th><th>건수</th><th>남은 크레딧</th><th>내용</th></tr></thead>
+    <tbody>
+    {% for l in ledger %}
+      <tr><td>{{ l.at | kst }}</td><td>{{ CREDIT_KIND.get(l.kind, l.kind) }}</td><td>{{ '%+d' % l.delta }}</td><td>{{ l.balance_after }}</td><td class="muted">{{ l.reason }}</td></tr>
+    {% else %}<tr><td colspan="5" class="muted">내역이 없어요.</td></tr>{% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section class="card" id="billing">
   <h2>이용 상태와 청구 내역</h2>
   <div>계정 상태: <b>{{ me.company.status_label }}</b>{% if me.company.terminate_on %} · 해지 예정일 {{ me.company.terminate_on }}{% endif %}
     {% if me.company.monthly_fee %} · 월 기본료 {{ '{:,}'.format(me.company.monthly_fee) }}원 (부가세 별도){% endif %}</div>
@@ -122,6 +139,23 @@
   </table>
   </div>
 </section>
+<section class="card" id="credits">
+  <h2>크레딧 (유료 시간 증명)</h2>
+  <div>남은 크레딧 <b style="font-size: 20px">{{ me.company.credit_balance or 0 }}</b>건 · 1건 {{ '{:,}'.format(credit_price) }}원 (부가세 별도)
+    {% if not paid_enabled %}<span class="hint">· 유료 인증기관 연결 준비 중</span>{% endif %}</div>
+  <p class="hint">기록을 올릴 때 "유료"를 고르면 1건씩 써요. 충전은 서비스 운영사에 요청해 주세요 (청구서가 오고, 입금이 확인되면 충전돼요).</p>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>시각</th><th>구분</th><th>건수</th><th>남은 크레딧</th><th>내용</th></tr></thead>
+    <tbody>
+    {% for l in ledger %}
+      <tr><td>{{ l.at | kst }}</td><td>{{ CREDIT_KIND.get(l.kind, l.kind) }}</td><td>{{ '%+d' % l.delta }}</td><td>{{ l.balance_after }}</td><td class="muted">{{ l.reason }}</td></tr>
+    {% else %}<tr><td colspan="5" class="muted">내역이 없어요.</td></tr>{% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+
 <section class="card" id="billing">
   <h2>이용 상태와 청구 내역</h2>
   <div>계정 상태: <b>{{ me.company.status_label }}</b>{% if me.company.terminate_on %} · 해지 예정일 {{ me.company.terminate_on }}{% endif %}

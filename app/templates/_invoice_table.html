@@ -5,7 +5,7 @@
   {% for i in invoices %}
     <tr>
       {% if show_company %}<td><a href="/super/companies/{{ i.company_id }}">{{ i.company.name }}</a></td>{% endif %}
-      <td>{{ i.period }}<div class="hint">{{ i.title }}</div></td>
+      <td>{{ i.period }}<div class="hint">{{ i.title }}{% if i.credits %} · {{ '지급됨' if i.credits_granted else '입금 시 크레딧 지급' }}{% endif %}</div></td>
       <td>{{ won(i.total) }}<div class="hint">공급가 {{ won(i.amount) }} + 부가세 {{ won(i.vat) }}</div></td>
       <td>{{ i.due_date }}{% if i.overdue_days(today) %}<div class="warn" style="font-size: 12px">{{ i.overdue_days(today) }}일 지남</div>{% endif %}</td>
       <td>{% if i.status == 'paid' %}<span class="ok">입금 완료</span>{% elif i.status == 'void' %}<span class="muted">취소</span>{% else %}<span class="warn">미납</span>{% endif %}</td>
