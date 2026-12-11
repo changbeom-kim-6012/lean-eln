@@ -45,10 +45,8 @@
   <form class="sign-form" method="post" action="/records/{{ record.id }}/sign">
     <input type="hidden" name="kind" value="{{ kind }}">
     <div class="sign-title">{{ SIGN_KIND[kind] }} 하기</div>
-    <label>서명할 사람
-      <select name="member_id">{% for m in signers %}<option value="{{ m.id }}">{{ m.name }} ({{ m.role_label }})</option>{% endfor %}</select>
-    </label>
-    <label>본인 이름 입력 (서명 확인)<input name="confirm_name" required placeholder="이름을 그대로 입력"></label>
+    <div><b>{{ signers[0].name }}</b> <span class="muted">({{ signers[0].role_label }})</span></div>
+    <label>내 비밀번호 (본인 확인)<input type="password" name="password" required autocomplete="current-password"></label>
     {% if kind == 'review' %}<label>점검 의견 (선택)<input name="comment" placeholder="예: 실험 조건 기재 확인"></label>{% endif %}
     <button class="btn" type="submit">서명</button>
   </form>

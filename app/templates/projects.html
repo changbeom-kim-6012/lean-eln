@@ -3,6 +3,7 @@
 {% block content %}
 <h1>프로젝트</h1>
 {% if error %}<div class="box-warn">{{ error }}</div>{% endif %}
+{% if me.is_admin %}
 <section class="card">
   <h2>새 프로젝트 등록</h2>
   <form class="stack" method="post" action="/projects">
@@ -43,6 +44,7 @@
     <div><button class="btn" type="submit">등록</button></div>
   </form>
 </section>
+{% endif %}
 <section class="card">
   <h2>프로젝트 목록</h2>
   <div class="table-wrap">
@@ -57,10 +59,10 @@
         <td>{{ p.leaders | map(attribute='name') | join(', ') or '-' }}</td>
         <td>{{ p.active_members | length }}명</td>
         <td><a href="/archive?project_id={{ p.id }}">{{ p.records | length }}건</a></td>
-        <td><a href="/projects/{{ p.id }}">관리</a></td>
+        <td><a href="/projects/{{ p.id }}">열기</a></td>
       </tr>
     {% else %}
-      <tr><td colspan="6" class="muted">아직 프로젝트가 없어요.</td></tr>
+      <tr><td colspan="6" class="muted">{{ '아직 프로젝트가 없어요.' if me.is_admin else '참여 중인 프로젝트가 없어요.' }}</td></tr>
     {% endfor %}
     </tbody>
   </table>

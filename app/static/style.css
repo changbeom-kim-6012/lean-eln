@@ -60,3 +60,16 @@ details summary { cursor: pointer; font-size: 14px; }
 label.check { flex-direction: column; }
 label.check input { margin-right: 6px; }
 @media (max-width: 900px) { .sign-form { grid-template-columns: minmax(0, 1fr); } }
+/* 5단계: 로그인 화면 */
+body.plain { display: flex; justify-content: center; padding: 48px 16px; }
+.plain-box { width: 100%; max-width: 440px; display: flex; flex-direction: column; gap: 16px; }
+.plain-brand { font-size: 22px; font-weight: 700; color: #17607A; }
+.nav .me { margin-top: auto; padding: 12px; border-top: 1px solid #2E3A47; font-size: 13px; color: #A9B4C0; }
+.nav .me b { color: #E8EDF2; }
+.nav .me form { display: inline; }
+.nav .me button { background: none; border: 0; color: #A9B4C0; text-decoration: underline; cursor: pointer; padding: 0; font: inherit; }
+.otp-setup { display: flex; flex-wrap: wrap; gap: 24px; align-items: flex-start; }
+.otp-setup .qr svg { width: 200px; height: 200px; background: #fff; }
+ol.steps { margin: 0 0 12px; padding-left: 20px; font-size: 14px; line-height: 1.7; }
+.tag { display: inline-block; font-size: 12px; padding: 2px 8px; border-radius: 10px; background: #EEF6F9; color: #17607A; font-weight: 700; }
+td.actions form { display: inline-block; margin: 0 4px 4px 0; }

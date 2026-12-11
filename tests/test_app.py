@@ -1,39 +1,68 @@
-"""웹 화면 전체 흐름 시험: 프로젝트 등록 → 기록 올리기 → 상세 → 검증 → 증명 파일."""
+"""웹 화면 전체 시험 (5단계: 로그인 포함).
+
+시험용 데이터베이스는 시험 전체가 같이 써요. 그래서 시험마다 이름을 다르게 씁니다.
+"""
 import io
+import re
 import zipfile
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app import main
+from app import auth, main
 from app.services import bundle
+
+ADMIN_EMAIL = "admin@test.kr"
+PW = "Passw0rd-123"
 
 
 @pytest.fixture
-def client(monkeypatch, fake_timestamps):
+def patched(monkeypatch, fake_timestamps):
     original = bundle.create_bundle
     monkeypatch.setattr(main.bundle_service, "create_bundle",
                         lambda **kw: original(**{**kw, "get_timestamps": fake_timestamps}))
     monkeypatch.setattr(main, "sign_timestamps", fake_timestamps)
-    with TestClient(main.app) as c:
-        yield c
 
 
-def member_id(client, name, project_id=None):
-    from app.db import SessionLocal
-    from app.models import ProjectMember
-    with SessionLocal() as db:
-        q = db.query(ProjectMember).filter_by(name=name)
-        if project_id:
-            q = q.filter_by(project_id=project_id)
-        return q.order_by(ProjectMember.id.desc()).first().id
+def login(c: TestClient, email: str, password: str = PW, follow=True):
+    return c.post("/login", data={"email": email, "password": password}, follow_redirects=follow)
 
 
+@pytest.fixture
+def client(patched):
+    """기업 관리자로 로그인한 브라우저. 처음이면 '처음 설정'부터 해요."""
+    c = TestClient(main.app)
+    c.__enter__()
+    if "처음 설정" in c.get("/setup").text:
+        r = c.post("/setup", data={"company_name": "시험회사", "name": "관리자", "email": ADMIN_EMAIL,
+                                   "password": PW, "password2": PW}, follow_redirects=False)
+        assert r.status_code == 303
+    else:
+        login(c, ADMIN_EMAIL)
+    yield c
+    c.__exit__(None, None, None)
+
+
+def new_browser() -> TestClient:
+    c = TestClient(main.app)
+    c.__enter__()
+    return c
+
+
+# ---------- 도우미 ----------
 def person_id(name):
     from app.db import SessionLocal
     from app.models import Person
     with SessionLocal() as db:
         return db.query(Person).filter_by(name=name).order_by(Person.id.desc()).first().id
+
+
+def member_id(name, project_id):
+    from app.db import SessionLocal
+    from app.models import ProjectMember
+    with SessionLocal() as db:
+        return db.query(ProjectMember).filter_by(name=name, project_id=project_id) \
+            .order_by(ProjectMember.id.desc()).first().id
 
 
 def add_people(client, *rows):
@@ -47,51 +76,179 @@ def make_project(client, name="과제A", **roles):
     for person_name, role in roles.items():
         data[f"role_{person_id(person_name)}"] = role
     r = client.post("/projects", data=data, follow_redirects=False)
+    assert r.status_code == 303, r.text
     return int(r.headers["location"].split("/")[2].split("?")[0])
 
 
+def invite_link(admin, name) -> str:
+    page = admin.post(f"/settings/people/{person_id(name)}/invite").text
+    return re.search(r"/invite/[A-Za-z0-9_\-]+", page).group(0)
+
+
+def browser_for(admin, name, password=PW) -> TestClient:
+    """관리자가 초대 링크를 만들고, 그 사람이 비밀번호를 정해 로그인한 브라우저."""
+    c = new_browser()
+    r = c.post(invite_link(admin, name), data={"password": password, "password2": password},
+               follow_redirects=False)
+    assert r.status_code == 303, r.text
+    return c
+
+
+def upload_file(c, pid, name="노트.txt", sign_now=True, expect=303):
+    data = {"project_id": pid, "memo": "메모"}
+    if sign_now:
+        data["sign_now"] = "1"
+    r = c.post("/upload", data=data, files={"file": (name, "실험 기록 내용".encode())}, follow_redirects=False)
+    assert r.status_code == expect, r.text
+    if expect == 303:
+        return int(r.headers["location"].split("/")[2].split("?")[0])
+
+
+# ---------- 시험 ----------
 def test_full_flow(client):
     assert client.get("/").status_code == 200
-    add_people(client, "김연구, kim@flow.kr, 연구소", "이연구, lee@flow.kr", "최대표")
+    add_people(client, "김연구, kim@flow.kr, 연구소", "최대표")
     r = client.post("/projects", data={"name": "스마트 처방 시스템", "start_date": "2026-01-01",
                                         "end_date": "2026-12-31",
-                                        f"role_{person_id('김연구')}": "leader",
-                                        f"role_{person_id('이연구')}": "member",
+                                        f"role_{person_id('관리자')}": "leader",
+                                        f"role_{person_id('김연구')}": "member",
                                         f"role_{person_id('최대표')}": "viewer"}, follow_redirects=False)
-    assert r.status_code == 303 and r.headers["location"].startswith("/projects/1")
-    page = client.get("/projects").text
-    assert "스마트 처방 시스템" in page
+    assert r.status_code == 303
+    assert "스마트 처방 시스템" in client.get("/projects").text
+    pid = int(r.headers["location"].split("/")[2].split("?")[0])
 
     content = "주간 회의록\n배합 비율 검토\n".encode("utf-8")
-    r = client.post("/upload", data={"project_id": "1", "writer_member_id": str(member_id(client, "이연구")), "memo": "1차", "plan": "free"},
+    r = client.post("/upload", data={"project_id": pid, "memo": "1차"},
                     files={"file": ("회의록.txt", content, "text/plain")}, follow_redirects=False)
     assert r.status_code == 303
     detail_url = r.headers["location"]
     page = client.get(detail_url).text
-    assert "회의록.txt" in page and "확인" in page
-
+    assert "회의록.txt" in page and "확인" in page and "관리자" in page
     record_id = detail_url.split("/")[2].split("?")[0]
     assert client.get(f"/records/{record_id}/original").content == content
 
-    # 같은 파일로 검증하면 일치
-    page = client.post("/verify", files={"file": ("x.txt", content)}).text
-    assert "일치해요" in page
-    # 한 글자라도 다르면 불일치
-    page = client.post("/verify", files={"file": ("x.txt", content + b"!")}).text
-    assert "일치하는 기록이 없어요" in page
+    assert "일치해요" in client.post("/verify", files={"file": ("x.txt", content)}).text
+    assert "일치하는 기록이 없어요" in client.post("/verify", files={"file": ("x.txt", content + b"!")}).text
 
-    # 증명 파일 zip
     z = zipfile.ZipFile(io.BytesIO(client.get(f"/records/{record_id}/proof").content))
     assert {"manifest.json", "README.txt", "tsa_1.tsr", "tsa_2.tsr"} <= set(z.namelist())
 
-    # 보관함 검색
     assert "회의록.txt" in client.get("/archive", params={"q": "회의"}).text
     assert "회의록.txt" not in client.get("/archive", params={"q": "없는말"}).text
 
 
-def test_upload_to_unknown_project_is_rejected(client):
-    r = client.post("/upload", data={"project_id": "999"}, files={"file": ("a.txt", b"x")})
-    assert r.status_code == 404
+def test_login_required_setup_closed_and_lockout(client):
+    anon = new_browser()
+    r = anon.get("/archive", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"].startswith("/login")
+    # 처음 설정은 계정이 생긴 뒤에는 닫혀요
+    assert anon.get("/setup", follow_redirects=False).headers["location"] == "/login"
+    # 틀린 비밀번호
+    assert "맞지 않아요" in login(anon, ADMIN_EMAIL, "wrong-pass-1").text
+    # 5번 틀리면 맞는 비밀번호도 잠겨요
+    add_people(client, "잠금이, lock@test.kr")
+    lock = browser_for(client, "잠금이")
+    lock.post("/logout")
+    for _ in range(auth.MAX_FAILED_LOGINS):
+        login(lock, "lock@test.kr", "wrong-pass-1")
+    assert "잠겼어요" in login(lock, "lock@test.kr").text
+    # 다른 사이트에서 온 요청은 막아요 (CSRF)
+    r = client.post("/settings/people", data={"name": "x"}, headers={"origin": "https://evil.example"})
+    assert r.status_code == 403
+
+
+def test_permissions_for_members(client):
+    add_people(client, "권책임, kwon@test.kr", "권연구, kwon2@test.kr", "권열람, kwon3@test.kr", "권외부, kwon4@test.kr")
+    pid = make_project(client, "권한과제", 권책임="leader", 권연구="member", 권열람="viewer")
+    other = make_project(client, "남의과제", 관리자="leader")
+
+    member = browser_for(client, "권연구")
+    # 관리자 메뉴는 못 들어가요
+    assert member.get("/settings/people").status_code == 403
+    assert "설정 · 구성원" not in member.get("/").text
+    assert member.post("/projects", data={"name": "몰래"}).status_code == 403
+    # 참여 안 한 프로젝트는 안 보여요
+    assert member.get(f"/projects/{other}").status_code == 404
+    assert "남의과제" not in member.get("/projects").text
+    assert upload_file(member, other, expect=404) is None
+    # 내 프로젝트에는 내 이름으로 올려요
+    rid = upload_file(member, pid, name="연구원기록.txt", sign_now=False)
+    assert "권연구" in member.get(f"/records/{rid}").text
+    # 참여자 관리는 못 해요
+    lead = member_id("권책임", pid)
+    assert member.post(f"/projects/{pid}/members/{lead}/role", data={"role": "viewer"}).status_code == 403
+
+    viewer = browser_for(client, "권열람")
+    assert "연구원기록.txt" in viewer.get("/archive").text   # 보기는 돼요
+    upload_file(viewer, pid, expect=403)                     # 올리기는 안 돼요
+
+    # 연구책임자는 자기 프로젝트 참여자를 관리할 수 있어요
+    leader = browser_for(client, "권책임")
+    r = leader.post(f"/projects/{pid}/members", data={"person_id": person_id("권외부"), "role": "viewer"})
+    assert "권외부 님을 열람자(으)로 추가했어요" in r.text
+
+    # 사용 중지하면 바로 로그아웃돼요
+    client.post(f"/settings/people/{person_id('권열람')}/deactivate")
+    assert viewer.get("/archive", follow_redirects=False).status_code == 303
+
+
+def test_otp_login_and_company_requirement(client):
+    add_people(client, "오티피, otp@test.kr")
+    c = browser_for(client, "오티피")
+    page = c.get("/account").text
+    assert "<svg" in page                       # QR 코드
+    secret = re.search(r'<div class="mono" style="font-size: 15px">([A-Z2-7]+)</div>', page).group(1)
+    assert "맞지 않아요" in c.post("/account/otp/enable", data={"code": "000000"}).text
+    assert "OTP를 켰어요" in c.post("/account/otp/enable", data={"code": auth.totp_code(secret)}).text
+    c.post("/logout")
+    # 다시 로그인하면 OTP를 물어봐요
+    r = login(c, "otp@test.kr", follow=False)
+    assert r.headers["location"] == "/login/otp"
+    assert c.get("/", follow_redirects=False).headers["location"] == "/login/otp"
+    assert "맞지 않아요" in c.post("/login/otp", data={"code": "123456"}).text
+    r = c.post("/login/otp", data={"code": auth.totp_code(secret)}, follow_redirects=False)
+    assert r.headers["location"] == "/"
+    assert c.get("/").status_code == 200
+
+    # 회사 전체 OTP 필수 → OTP 없는 사람은 내 정보 화면으로 보내져요
+    add_people(client, "필수이, must@test.kr")
+    must = browser_for(client, "필수이")
+    # 관리자 본인이 OTP를 안 켰으면 필수로 못 바꿔요 (스스로 잠기는 것 방지)
+    assert "먼저 내 정보에서" in client.post("/settings/company", data={"name": "시험회사", "otp_required": "1"}).text
+    set_otp_required(True)
+    assert must.get("/archive", follow_redirects=False).headers["location"].startswith("/account")
+    assert must.get("/account").status_code == 200
+    set_otp_required(False)   # 원래대로
+    assert must.get("/archive").status_code == 200
+
+
+def set_otp_required(value: bool):
+    from app.db import SessionLocal
+    from app.models import Company
+    with SessionLocal() as db:
+        db.query(Company).filter_by(name="시험회사").one().otp_required = value
+        db.commit()
+
+
+def test_password_change_and_reset(client):
+    add_people(client, "비번이, pw@test.kr")
+    a = browser_for(client, "비번이")
+    b = new_browser()
+    login(b, "pw@test.kr")
+    assert "지금 비밀번호가 맞지 않아요" in a.post("/account/password", data={
+        "current": "wrong", "password": "NewPassw0rd!", "password2": "NewPassw0rd!"}).text
+    assert "10자 이상" in a.post("/account/password", data={
+        "current": PW, "password": "short1", "password2": "short1"}).text
+    assert "바꿨어요" in a.post("/account/password", data={
+        "current": PW, "password": "NewPassw0rd!", "password2": "NewPassw0rd!"}).text
+    # 다른 브라우저의 로그인은 끊겨요
+    assert b.get("/", follow_redirects=False).status_code == 303
+    assert login(b, "pw@test.kr", "NewPassw0rd!").status_code == 200
+    # 재설정 링크는 한 번만 써요
+    link = invite_link(client, "비번이")
+    c = new_browser()
+    c.post(link, data={"password": "Reset-Passw0rd", "password2": "Reset-Passw0rd"})
+    assert "쓸 수 없어요" in new_browser().get(link).text
 
 
 def test_people_directory(client):
@@ -101,70 +258,50 @@ def test_people_directory(client):
     assert "건너뜀" in client.post("/settings/people", data={"bulk": "중복, gnd@t.kr"}).text
     assert "이메일 형식" in client.post("/settings/people", data={"name": "x", "email": "잘못"}).text
 
-    # 명부에서 이름을 고치면 프로젝트 참여자 이름도 바뀌어요
     pid = make_project(client, "명부과제", 가나다="leader", 라마바="member")
     client.post(f"/settings/people/{person_id('라마바')}/edit",
                 data={"name": "라마바(개명)", "email": "rmb@t.kr", "department": "품질"})
     page = client.get(f"/projects/{pid}").text
     assert "라마바(개명)" in page and "품질" in page
 
-    # 유일한 연구책임자는 사용 중지할 수 없어요
-    r = client.post(f"/settings/people/{person_id('가나다')}/deactivate")
-    assert "유일한 연구책임자" in r.text
-    # 사용 중지하면 프로젝트에서도 참여 종료
-    r = client.post(f"/settings/people/{person_id('라마바(개명)')}/deactivate")
-    assert "사용 중지했어요" in r.text
-    upload = client.get(f"/upload?project_id={pid}").text
-    assert "라마바(개명)" not in upload
-    # 사용 중지한 사람은 새 프로젝트 후보에도 안 나와요
+    assert "유일한 연구책임자" in client.post(f"/settings/people/{person_id('가나다')}/deactivate").text
+    assert "사용 중지했어요" in client.post(f"/settings/people/{person_id('라마바(개명)')}/deactivate").text
     assert f"role_{person_id('라마바(개명)')}" not in client.get("/projects").text
+    # 본인은 사용 중지·관리자 해제 못 해요
+    assert "본인은" in client.post(f"/settings/people/{person_id('관리자')}/deactivate").text
+    assert "스스로 뺄 수 없어요" in client.post(f"/settings/people/{person_id('관리자')}/admin", data={"make": 0}).text
+    # 이메일 없는 사람은 초대 못 해요
+    add_people(client, "메일없음")
+    assert "이메일을 먼저" in client.post(f"/settings/people/{person_id('메일없음')}/invite").text
 
 
 def test_project_members_and_roles(client):
-    add_people(client, "김책임, kim@test.kr", "이연구", "최대표", "정연구, jung@test.kr", "남책임")
-    # 연구책임자 없이는 등록 안 돼요
+    add_people(client, "김책임, kim@test.kr", "이연구, lee@roles.kr", "최대표2", "정연구, jung@test.kr", "남책임")
     r = client.post("/projects", data={"name": "책임자없음", f"role_{person_id('이연구')}": "member"})
     assert "연구책임자를 1명 이상" in r.text
 
-    pid = make_project(client, 김책임="leader", 이연구="member", 최대표="viewer")
+    pid = make_project(client, 김책임="leader", 이연구="member", 최대표2="viewer")
     page = client.get(f"/projects/{pid}").text
-    for text in ["김책임", "kim@test.kr", "이연구", "최대표", "연구책임자", "참여연구원", "열람자"]:
+    for text in ["김책임", "kim@test.kr", "이연구", "최대표2", "연구책임자", "참여연구원", "열람자"]:
         assert text in page
 
-    leader, viewer = member_id(client, "김책임", pid), member_id(client, "최대표", pid)
-    # 하나뿐인 연구책임자는 역할을 바꾸거나 참여 종료할 수 없어요
+    leader = member_id("김책임", pid)
     assert "최소 1명" in client.post(f"/projects/{pid}/members/{leader}/role", data={"role": "member"}).text
     assert "최소 1명" in client.post(f"/projects/{pid}/members/{leader}/leave").text
 
-    # 명부에서 골라 추가, 이미 참여 중이면 막아요
     client.post(f"/projects/{pid}/members", data={"person_id": person_id("정연구"), "role": "leader"})
-    r = client.post(f"/projects/{pid}/members", data={"person_id": person_id("정연구"), "role": "member"})
-    assert "이미 참여 중" in r.text
+    assert "이미 참여 중" in client.post(f"/projects/{pid}/members",
+                                        data={"person_id": person_id("정연구"), "role": "member"}).text
+    assert "참여연구원(으)로 바꿨어요" in client.post(f"/projects/{pid}/members/{leader}/role",
+                                                 data={"role": "member"}).text
 
-    # 책임자가 2명이 되면 원래 책임자를 연구원으로 바꿀 수 있어요
-    r = client.post(f"/projects/{pid}/members/{leader}/role", data={"role": "member"})
-    assert "참여연구원(으)로 바꿨어요" in r.text
-
-    # 열람자는 기록을 올릴 수 없어요
-    r = client.post("/upload", data={"project_id": pid, "writer_member_id": viewer},
-                    files={"file": ("a.txt", b"x")})
-    assert r.status_code == 400
-    # 다른 프로젝트 참여자로도 올릴 수 없어요
-    other = make_project(client, "과제B", 남책임="leader")
-    r = client.post("/upload", data={"project_id": other, "writer_member_id": member_id(client, "이연구", pid)},
-                    files={"file": ("a.txt", b"x")})
-    assert r.status_code == 400
-
-    # 참여 종료 → 기록자 목록에서 빠지고, 다시 참여하면 돌아와요
-    lee = member_id(client, "이연구", pid)
+    lee = member_id("이연구", pid)
     client.post(f"/projects/{pid}/members/{lee}/leave")
-    assert f'value="{lee}"' not in client.get(f"/upload?project_id={pid}").text
-    r = client.post("/upload", data={"project_id": pid, "writer_member_id": lee}, files={"file": ("a.txt", b"x")})
-    assert r.status_code == 400
+    lee_browser = browser_for(client, "이연구")
+    assert lee_browser.get(f"/projects/{pid}").status_code == 404      # 참여 종료하면 안 보여요
     client.post(f"/projects/{pid}/members/{lee}/rejoin")
-    assert f'value="{lee}"' in client.get(f"/upload?project_id={pid}").text
+    assert lee_browser.get(f"/projects/{pid}").status_code == 200
 
-    # 기본 정보 수정
     r = client.post(f"/projects/{pid}/edit", data={"name": "과제A 개정", "start_date": "2026-03-01", "end_date": ""})
     assert "과제A 개정" in r.text
 
@@ -182,95 +319,78 @@ def test_leader_name_from_stage1_is_moved_to_members(client):
     with SessionLocal() as db:
         p = db.query(Project).filter_by(name="옛 과제").one()
         assert [(m.name, m.role) for m in p.members] == [("옛책임", "leader")]
-        # 구성원 명부에도 옮겨져요
         assert p.members[0].person is not None and p.members[0].person.name == "옛책임"
 
 
-def upload_file(client, pid, writer_mid, name="노트.txt", sign_now=True):
-    data = {"project_id": pid, "writer_member_id": writer_mid, "memo": "메모"}
-    if sign_now:
-        data["sign_now"] = "1"
-    r = client.post("/upload", data=data, files={"file": (name, "실험 기록 내용".encode())},
-                    follow_redirects=False)
-    assert r.status_code == 303, r.text
-    return int(r.headers["location"].split("/")[2].split("?")[0])
-
-
 def test_signatures_inbox_and_proof(client):
-    add_people(client, "서책임, seo@sig.kr", "서연구, seo2@sig.kr", "서열람")
-    pid = make_project(client, "서명과제", 서책임="leader", 서연구="member", 서열람="viewer")
-    writer = member_id(client, "서연구", pid)
-    leader = member_id(client, "서책임", pid)
+    add_people(client, "서책임, seo@sig.kr", "서연구, seo2@sig.kr")
+    pid = make_project(client, "서명과제", 서책임="leader", 서연구="member")
+    writer = browser_for(client, "서연구")
+    leader = browser_for(client, "서책임")
 
-    # 1) 올릴 때 서명 안 함 → 기록자 서명 대기
-    rid = upload_file(client, pid, writer, sign_now=False)
-    page = client.get(f"/records/{rid}").text
-    assert "기록자 서명 대기" in page
-    # 서명함: 기록자에게 보임
-    page = client.get(f"/inbox?person_id={person_id('서연구')}").text
-    assert "노트.txt" in page
-    # 점검은 기록자 서명 전에 못 함
-    r = client.post(f"/records/{rid}/sign", data={"kind": "review", "member_id": leader, "confirm_name": "서책임"})
-    assert "할 수 없어요" in r.text
-    # 다른 사람은 기록자 서명 못 함
-    r = client.post(f"/records/{rid}/sign", data={"kind": "write", "member_id": leader, "confirm_name": "서책임"})
-    assert "할 수 없어요" in r.text
-    # 이름 확인이 틀리면 안 됨
-    r = client.post(f"/records/{rid}/sign", data={"kind": "write", "member_id": writer, "confirm_name": "다른이름"})
-    assert "정확히 입력" in r.text
-    r = client.post(f"/records/{rid}/sign", data={"kind": "write", "member_id": writer, "confirm_name": "서연구"})
+    rid = upload_file(writer, pid, sign_now=False)
+    assert "기록자 서명 대기" in writer.get(f"/records/{rid}").text
+    assert "노트.txt" in writer.get("/inbox").text
+    # 점검은 기록자 서명 전에 못 하고, 남이 기록자 서명도 못 해요
+    assert "할 수 없어요" in leader.post(f"/records/{rid}/sign", data={"kind": "review", "password": PW}).text
+    assert "할 수 없어요" in leader.post(f"/records/{rid}/sign", data={"kind": "write", "password": PW}).text
+    # 비밀번호가 틀리면 서명 안 돼요
+    assert "비밀번호를 정확히" in writer.post(f"/records/{rid}/sign", data={"kind": "write", "password": "x"}).text
+    r = writer.post(f"/records/{rid}/sign", data={"kind": "write", "password": PW})
     assert "기록자 서명을 남겼어요" in r.text and "점검 대기" in r.text
-    # 같은 서명 두 번은 안 됨
-    r = client.post(f"/records/{rid}/sign", data={"kind": "write", "member_id": writer, "confirm_name": "서연구"})
-    assert "할 수 없어요" in r.text
+    assert "할 수 없어요" in writer.post(f"/records/{rid}/sign", data={"kind": "write", "password": PW}).text
 
-    # 2) 연구책임자 서명함에 점검 요청
-    page = client.get(f"/inbox?person_id={person_id('서책임')}").text
-    assert "노트.txt" in page
-    r = client.post(f"/records/{rid}/sign", data={"kind": "review", "member_id": leader,
-                                                  "confirm_name": "서 책임", "comment": "확인함"})
+    assert "노트.txt" in leader.get("/inbox").text
+    assert "서명 대기" in leader.get("/").text
+    r = leader.post(f"/records/{rid}/sign", data={"kind": "review", "password": PW, "comment": "확인함"})
     assert "점검 서명을 남겼어요" in r.text and "서명 완료" in r.text and "확인함" in r.text
 
-    # 3) 증명 파일에 서명 파일과 서명 시간 증명이 들어감
-    z = zipfile.ZipFile(io.BytesIO(client.get(f"/records/{rid}/proof").content))
+    z = zipfile.ZipFile(io.BytesIO(leader.get(f"/records/{rid}/proof").content))
     names = set(z.namelist())
-    assert {"sig_1.json", "sig_2.json"} <= names or any(n.startswith("sig_") and n.endswith(".json") for n in names)
-    assert any(n.startswith("sig_") and n.endswith(".tsr") for n in names)
+    sig_files = sorted(n for n in names if n.startswith("sig_") and n.endswith(".json"))
+    assert len(sig_files) == 2 and any(n.endswith(".tsr") and n.startswith("sig_") for n in names)
     import json
-    sig = json.loads(z.read(sorted(n for n in names if n.endswith(".json") and n.startswith("sig_"))[-1]))
-    assert sig["kind"] == "review" and sig["signer"]["name"] == "서책임"
+    kinds = {json.loads(z.read(n))["kind"]: json.loads(z.read(n))["signer"]["name"] for n in sig_files}
+    assert kinds == {"write": "서연구", "review": "서책임"}
 
-    # 4) 올리면서 서명 → 바로 점검 대기
-    rid2 = upload_file(client, pid, writer, name="두번째.txt", sign_now=True)
-    assert "점검 대기" in client.get(f"/records/{rid2}").text
-    # 보관함 서명 상태 필터
-    page = client.get("/archive", params={"status": "review_pending", "project_id": pid}).text
+    rid2 = upload_file(writer, pid, name="두번째.txt", sign_now=True)
+    assert "점검 대기" in writer.get(f"/records/{rid2}").text
+    page = writer.get("/archive", params={"status": "review_pending", "project_id": pid}).text
     assert "두번째.txt" in page and "노트.txt" not in page
 
 
 def test_self_review_when_only_leader(client):
-    add_people(client, "혼자책임")
-    pid = make_project(client, "혼자과제", 혼자책임="leader")
-    me = member_id(client, "혼자책임", pid)
-    rid = upload_file(client, pid, me, sign_now=True)
-    r = client.post(f"/records/{rid}/sign", data={"kind": "review", "member_id": me, "confirm_name": "혼자책임"})
+    pid = make_project(client, "혼자과제", 관리자="leader")
+    rid = upload_file(client, pid, sign_now=True)
+    r = client.post(f"/records/{rid}/sign", data={"kind": "review", "password": PW})
     assert "본인 점검" in r.text and "서명 완료" in r.text
 
 
 def test_excel_export(client):
     from openpyxl import load_workbook
-    add_people(client, "엑셀책임")
-    pid = make_project(client, "엑셀과제", 엑셀책임="leader")
-    me = member_id(client, "엑셀책임", pid)
-    upload_file(client, pid, me, name="=수식처럼.txt", sign_now=True)
+    pid = make_project(client, "엑셀과제", 관리자="leader")
+    upload_file(client, pid, name="=수식처럼.txt", sign_now=True)
     r = client.get("/archive/export.xlsx", params={"project_id": pid})
     assert r.status_code == 200 and "spreadsheetml" in r.headers["content-type"]
-    wb = load_workbook(io.BytesIO(r.content))
-    ws = wb["기록 목록"]
+    ws = load_workbook(io.BytesIO(r.content))["기록 목록"]
     header = [c.value for c in ws[1]]
-    assert "파일명" in header and "서명 상태" in header and "묶음 지문(SHA-256)" in header
     row = [c.value for c in ws[2]]
-    assert row[header.index("파일명")] == "=수식처럼.txt"   # 수식이 아니라 글자로
+    assert row[header.index("파일명")] == "=수식처럼.txt"
     assert row[header.index("서명 상태")] == "점검 대기"
-    assert row[header.index("기록자 서명")] == "엑셀책임"
+    assert row[header.index("기록자 서명")] == "관리자"
     assert ws.max_row == 2
+
+
+def test_manage_create_company(client, capsys):
+    from app import manage
+    manage.main(["create-company", "고객사A", "고객관리자", "boss@customer.kr"])
+    out = capsys.readouterr().out
+    link = re.search(r"/invite/[A-Za-z0-9_\-]+", out).group(0)
+    c = new_browser()
+    c.post(link, data={"password": PW, "password2": PW})
+    page = c.get("/").text
+    assert "고객사A" in page
+    # 다른 회사 자료는 안 보여요
+    assert "권한과제" not in c.get("/projects").text and "회의록.txt" not in c.get("/archive").text
+    assert c.get("/settings/people").status_code == 200   # 그 회사의 관리자
+    assert "관리자@" not in c.get("/settings/people").text

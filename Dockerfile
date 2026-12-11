@@ -27,4 +27,5 @@ USER eln
 
 ENV DATA_DIR=/data/files
 EXPOSE 8000
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
+# --proxy-headers: 앞단 Caddy(HTTPS)가 알려 주는 "https로 들어왔다"는 정보를 믿어요.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2", "--proxy-headers", "--forwarded-allow-ips", "*"]

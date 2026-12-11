@@ -5,7 +5,18 @@
 {% if msg %}<div class="box-ok">{{ msg }}</div>{% endif %}
 {% if error %}<div class="box-warn">{{ error }}</div>{% endif %}
 <div class="box-info">회사 사람을 여기서 한 번만 등록하면, 프로젝트에서는 이 명부에서 골라 역할만 정하면 돼요.
-퇴사한 사람은 지우지 않고 "사용 중지"로 바꿔요. 과거 기록에는 이름이 그대로 남아요. (5단계에서 이 이메일로 로그인 계정을 만들어요.)</div>
+이메일이 로그인 아이디예요. 등록한 뒤 "초대 링크"를 만들어 본인에게 보내면, 본인이 비밀번호를 정하고 로그인해요.
+퇴사한 사람은 지우지 않고 "사용 중지"로 바꿔요 (로그인이 막히고, 과거 기록에는 이름이 그대로 남아요).</div>
+
+<section class="card">
+  <h2>회사 설정</h2>
+  <form class="add-member add-member-2" method="post" action="/settings/company">
+    <label>회사 이름<input name="name" value="{{ me.company.name }}" required></label>
+    <label class="check"><span><input type="checkbox" name="otp_required" value="1" {{ 'checked' if me.company.otp_required }}> 모든 구성원 OTP 필수</span>
+      <span class="hint">외부(인터넷)에서 쓸 때 권장해요.</span></label>
+    <button class="btn light" type="submit">저장</button>
+  </form>
+</section>
 
 <section class="card">
   <h2>구성원 추가</h2>
@@ -31,7 +42,7 @@
   <h2>구성원 ({{ people | selectattr('active') | list | length }}명 사용 중)</h2>
   <div class="table-wrap">
   <table>
-    <thead><tr><th>이름</th><th>이메일</th><th>부서</th><th>참여 프로젝트</th><th>상태</th><th></th></tr></thead>
+    <thead><tr><th>이름</th><th>이메일</th><th>부서</th><th>참여 프로젝트</th><th>계정</th><th></th></tr></thead>
     <tbody>
     {% for p in people %}
       <tr class="{{ '' if p.active else 'muted' }}">
@@ -46,14 +57,37 @@
         <td>
           {% for m in p.memberships if m.active %}<a href="/projects/{{ m.project_id }}">{{ m.project.name }}</a> <span class="muted">({{ m.role_label }})</span>{% if not loop.last %}<br>{% endif %}{% else %}<span class="muted">-</span>{% endfor %}
         </td>
-        <td>{% if p.active %}<span class="ok">사용 중</span>{% else %}사용 중지<br><span class="muted">{{ p.left_at | kst }}</span>{% endif %}</td>
         <td>
+          {% if not p.active %}사용 중지<br><span class="muted">{{ p.left_at | kst }}</span>
+          {% elif p.password_hash %}<span class="ok">로그인 가능</span>{% if p.is_admin %} <span class="tag">관리자</span>{% endif %}
+            <br><span class="hint">OTP {{ '사용' if p.totp_enabled else '안 씀' }} · 마지막 {{ p.last_login_at | kst }}</span>
+          {% elif p.invite_token_hash %}<span class="warn">초대 보냄</span>
+          {% else %}<span class="muted">초대 전</span>{% endif %}
+        </td>
+        <td class="actions">
           {% if p.active %}
+          <form method="post" action="/settings/people/{{ p.id }}/invite" class="inline">
+            <button class="btn light small" type="submit">{{ '비밀번호 재설정 링크' if p.password_hash else '초대 링크' }}</button>
+          </form>
+          {% if p.id != me.id %}
+          <form method="post" action="/settings/people/{{ p.id }}/admin" class="inline">
+            <input type="hidden" name="make" value="{{ 0 if p.is_admin else 1 }}">
+            <button class="btn light small" type="submit">{{ '관리자 해제' if p.is_admin else '관리자 지정' }}</button>
+          </form>
+          {% endif %}
+          {% if p.totp_enabled %}
+          <form method="post" action="/settings/people/{{ p.id }}/reset-otp" class="inline"
+                onsubmit="return confirm('{{ p.name }} 님의 OTP를 초기화할까요? 휴대폰을 잃어버렸을 때 써요.')">
+            <button class="btn light small" type="submit">OTP 초기화</button>
+          </form>
+          {% endif %}
+          {% endif %}
+          {% if p.active and p.id != me.id %}
           <form method="post" action="/settings/people/{{ p.id }}/deactivate" class="inline"
                 onsubmit="return confirm('{{ p.name }} 님을 사용 중지할까요? 참여 중인 프로젝트에서도 모두 참여 종료돼요. 이미 올린 기록은 남아요.')">
             <button class="btn light small" type="submit">사용 중지</button>
           </form>
-          {% else %}
+          {% elif not p.active %}
           <form method="post" action="/settings/people/{{ p.id }}/activate" class="inline">
             <button class="btn light small" type="submit">다시 사용</button>
           </form>

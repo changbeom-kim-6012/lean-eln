@@ -24,19 +24,23 @@
         <td>{{ m.department or '-' }}</td>
         <td>{{ m.email or '-' }}</td>
         <td>
+          {% if can_manage %}
           <form method="post" action="/projects/{{ project.id }}/members/{{ m.id }}/role" class="inline">
             <select name="role" onchange="this.form.submit()">
               {% for key, label in ROLES.items() %}<option value="{{ key }}" {{ 'selected' if key == m.role }}>{{ label }}</option>{% endfor %}
             </select>
             <noscript><button class="btn light small" type="submit">변경</button></noscript>
           </form>
+          {% else %}{{ m.role_label }}{% endif %}
         </td>
         <td class="muted">{{ ROLE_HELP[m.role] }}</td>
         <td>
+          {% if can_manage %}
           <form method="post" action="/projects/{{ project.id }}/members/{{ m.id }}/leave" class="inline"
                 onsubmit="return confirm('{{ m.name }} 님을 참여 종료로 바꿀까요? 이미 올린 기록은 남아요.')">
             <button class="btn light small" type="submit">참여 종료</button>
           </form>
+          {% endif %}
         </td>
       </tr>
     {% endfor %}
@@ -44,6 +48,7 @@
   </table>
   </div>
 
+  {% if can_manage %}
   <h2 style="margin-top: 20px">참여자 추가</h2>
   {% if candidates %}
   <form class="add-member add-member-2" method="post" action="/projects/{{ project.id }}/members">
@@ -62,7 +67,8 @@
   {% else %}
   <p class="muted">명부의 모든 구성원이 이미 참여 중이에요.</p>
   {% endif %}
-  <p class="hint">목록에 없는 사람은 <a href="/settings/people">설정 · 구성원</a>에서 먼저 등록해 주세요.</p>
+  <p class="hint">목록에 없는 사람은 {% if me.is_admin %}<a href="/settings/people">설정 · 구성원</a>에서 먼저 등록해 주세요{% else %}기업 관리자에게 구성원 등록을 요청해 주세요{% endif %}.</p>
+  {% endif %}
   <p class="hint">연구책임자는 최소 1명 있어야 해요. 사람을 지우지 않고 "참여 종료"로 두는 이유는, 그 사람이 올린 기록이 30년간 남아야 하기 때문이에요.</p>
 
   {% if ended %}
@@ -74,8 +80,8 @@
         <tr>
           <td>{{ m.name }}</td><td>{{ m.email or '-' }}</td><td>{{ m.role_label }}</td>
           <td class="muted">{{ m.left_at | kst }} 종료</td>
-          <td><form method="post" action="/projects/{{ project.id }}/members/{{ m.id }}/rejoin" class="inline">
-            <button class="btn light small" type="submit">다시 참여</button></form></td>
+          <td>{% if can_manage %}<form method="post" action="/projects/{{ project.id }}/members/{{ m.id }}/rejoin" class="inline">
+            <button class="btn light small" type="submit">다시 참여</button></form>{% endif %}</td>
         </tr>
       {% endfor %}
       </tbody>
@@ -84,6 +90,7 @@
   {% endif %}
 </section>
 
+{% if can_manage %}
 <section class="card">
   <h2>기본 정보</h2>
   <form class="stack" method="post" action="/projects/{{ project.id }}/edit">
@@ -95,4 +102,5 @@
     <div><button class="btn light" type="submit">저장</button></div>
   </form>
 </section>
+{% endif %}
 {% endblock %}

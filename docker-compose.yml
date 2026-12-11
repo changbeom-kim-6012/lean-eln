@@ -8,11 +8,12 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg2://eln:${POSTGRES_PASSWORD}@db:5432/eln
       DATA_DIR: /data/files
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8080}
     volumes:
       - eln_files:/data/files
     ports:
-      # 1단계(로그인 없음)에서는 회사 안에서만 접속하세요. 인터넷에 열지 마세요.
       # 왼쪽 숫자 = 브라우저로 접속할 번호. 다른 프로그램과 겹치면 .env 의 APP_PORT 를 바꾸세요.
+      # 인터넷에는 이 번호를 열지 말고, 아래 caddy(HTTPS)를 통해서만 여세요.
       - "${APP_PORT:-8080}:8000"
     depends_on:
       db:
@@ -32,6 +33,24 @@ services:
       interval: 5s
       retries: 10
 
+  # 외부 접속용 HTTPS. 평소(사내/내 컴퓨터)에는 켜지지 않고,
+  # docker compose --profile https up -d 로 실행할 때만 켜져요. (.env 에 DOMAIN 필요)
+  caddy:
+    image: caddy:2
+    profiles: ["https"]
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on:
+      - app
+
 volumes:
+  caddy_data:  # HTTPS 인증서
   eln_files:   # 올린 파일 (원본, PDF, 증명서) ← 반드시 백업
   eln_db:      # 데이터베이스 ← 반드시 백업

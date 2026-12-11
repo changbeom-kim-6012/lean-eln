@@ -7,12 +7,13 @@
   /settings/people  설정 → 구성원 명부 (기업 관리자가 회사 사람을 등록)
   /inbox            서명함 (내가 서명할 기록, 점검할 기록)
   /archive/export.xlsx  기록 목록 엑셀로 받기
+  /setup /login /logout /invite/{token} /account   처음 설정, 로그인, 초대, 내 정보(비밀번호·OTP)
   /upload           기록 올리기
   /records/{id}     기록 상세 (묶음, 지문, 시간 증명, 누락 검사)
   /archive          기록 보관함 (검색)
   /verify           파일 검증 (그때 그 파일이 맞는지)
 
-주의: 아직 로그인이 없어요. 로그인(5단계)이 생기기 전에는 회사 안에서만 쓰세요.
+5단계부터 로그인이 필요해요. 인터넷에 열 때는 HTTPS(자물쇠 주소)로만 여세요 (README 참고).
 """
 import io
 import tempfile
@@ -23,17 +24,19 @@ from urllib.parse import quote
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import PlainTextResponse
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import inspect, or_, select, text
+from sqlalchemy import and_, inspect, or_, select, text
 from sqlalchemy.orm import Session, selectinload
 
-from . import config
+from . import auth, config
+from .auth import LoginRedirect, admin_user, current_user
 from .db import Base, SessionLocal, engine, get_db
 from .models import (
     ROLE_HELP, ROLES, SIGN_KIND, SIGN_STATUS, Company, Person, Project, ProjectMember, Record,
-    Signature, Timestamp, utcnow,
+    LoginSession, Signature, Timestamp, utcnow,
 )
 from .services import bundle as bundle_service
 from .services import excel, signing
@@ -52,6 +55,30 @@ async def lifespan(_app):
 app = FastAPI(title="Lean ELN", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=APP_DIR / "static"), name="static")
 templates = Jinja2Templates(directory=APP_DIR / "templates")
+
+
+@app.exception_handler(LoginRedirect)
+async def _login_redirect(_request: Request, exc: LoginRedirect):
+    return RedirectResponse(exc.url, status_code=303)
+
+
+@app.middleware("http")
+async def security_guard(request: Request, call_next):
+    """다른 사이트에서 몰래 보내는 요청(CSRF)을 막고, 보안 머리말을 붙입니다."""
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        origin = request.headers.get("origin") or request.headers.get("referer") or ""
+        if origin:
+            from urllib.parse import urlsplit
+
+            if urlsplit(origin).netloc != request.headers.get("host", ""):
+                return PlainTextResponse("다른 사이트에서 온 요청은 받지 않아요.", status_code=403)
+    response = await call_next(request)
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    if request.url.scheme == "https":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+    return response
 
 PDF_SOURCE_LABEL = {
     "converted": "자동 변환본 (원본과 모양이 다를 수 있음)",
@@ -115,6 +142,28 @@ def _add_missing_columns(conn) -> None:
     cols = {c["name"] for c in insp.get_columns("records")}
     if "writer_member_id" not in cols:
         conn.execute(text("ALTER TABLE records ADD COLUMN writer_member_id INTEGER REFERENCES project_members(id)"))
+    # 5단계: 로그인용 칸
+    new_cols = {
+        "companies": [("otp_required", "BOOLEAN NOT NULL DEFAULT FALSE")],
+        "people": [
+            ("is_admin", "BOOLEAN NOT NULL DEFAULT FALSE"),
+            ("password_hash", "VARCHAR(300) NOT NULL DEFAULT ''"),
+            ("totp_secret", "VARCHAR(64) NOT NULL DEFAULT ''"),
+            ("totp_enabled", "BOOLEAN NOT NULL DEFAULT FALSE"),
+            ("invite_token_hash", "VARCHAR(64) NOT NULL DEFAULT ''"),
+            ("invite_expires", "TIMESTAMP WITH TIME ZONE"),
+            ("failed_logins", "INTEGER NOT NULL DEFAULT 0"),
+            ("locked_until", "TIMESTAMP WITH TIME ZONE"),
+            ("last_login_at", "TIMESTAMP WITH TIME ZONE"),
+        ],
+    }
+    for table, columns in new_cols.items():
+        have = {c["name"] for c in insp.get_columns(table)}
+        for name, ddl in columns:
+            if name not in have:
+                if conn.dialect.name == "sqlite":
+                    ddl = ddl.replace("TIMESTAMP WITH TIME ZONE", "DATETIME").replace("FALSE", "0")
+                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
 
 
 def _link_records_to_writers(db: Session) -> None:
@@ -162,36 +211,309 @@ def _link_members_to_people(db: Session) -> None:
         m.person_id = person.id
 
 
-def current_company(db: Session) -> Company:
-    return db.scalar(select(Company).order_by(Company.id).limit(1))
-
-
 def render(request: Request, name: str, **ctx):
     ctx["active"] = ctx.get("active", "")
+    ctx.setdefault("me", getattr(request.state, "me", None))
     return templates.TemplateResponse(request, name, ctx)
+
+
+def _scope(stmt, me: Person):
+    """보이는 범위: 같은 회사 + (관리자는 전체, 일반 구성원은 참여 중인 프로젝트만)."""
+    stmt = stmt.where(Project.company_id == me.company_id)
+    if not me.is_admin:
+        stmt = stmt.where(Project.members.any(
+            and_(ProjectMember.person_id == me.id, ProjectMember.active.is_(True))
+        ))
+    return stmt
+
+
+def _my_membership(project: Project, me: Person) -> ProjectMember | None:
+    return next((m for m in project.active_members if m.person_id == me.id), None)
+
+
+def _require_manager(project: Project, me: Person) -> None:
+    """프로젝트 관리(참여자·기본 정보)는 기업 관리자나 그 프로젝트의 연구책임자만."""
+    mine = _my_membership(project, me)
+    if not (me.is_admin or (mine and mine.role == "leader")):
+        raise HTTPException(403, "기업 관리자나 이 프로젝트의 연구책임자만 할 수 있어요.")
+
+
+# ---------- 처음 설정 · 로그인 · 초대 · 내 정보 ----------
+def _safe_next(next_url: str) -> str:
+    """로그인 뒤 돌아갈 주소는 우리 사이트 안쪽만 허용해요."""
+    return next_url if next_url.startswith("/") and not next_url.startswith("//") else "/"
+
+
+def _login_response(db: Session, request: Request, person: Person, otp_ok: bool, next_url: str = "/"):
+    token = auth.start_session(db, person, request, otp_ok=otp_ok)
+    person.failed_logins, person.locked_until = 0, None
+    if otp_ok or not person.totp_enabled:
+        person.last_login_at = utcnow()
+    db.commit()
+    target = _safe_next(next_url) if (otp_ok or not person.totp_enabled) else "/login/otp"
+    resp = RedirectResponse(target, status_code=303)
+    auth.set_session_cookie(resp, request, token)
+    return resp
+
+
+@app.get("/setup")
+def setup_form(request: Request, db: Session = Depends(get_db)):
+    """처음 한 번: 회사 이름과 기업 관리자 계정을 만들어요. 계정이 하나라도 있으면 닫혀요."""
+    if auth.any_account_exists(db):
+        return RedirectResponse("/login", status_code=303)
+    company = db.scalar(select(Company).order_by(Company.id).limit(1))
+    return render(request, "setup.html", company_name=company.name if company else "", error="")
+
+
+@app.post("/setup")
+def setup_submit(
+    request: Request,
+    company_name: str = Form(""),
+    name: str = Form(""),
+    email: str = Form(""),
+    password: str = Form(""),
+    password2: str = Form(""),
+    db: Session = Depends(get_db),
+):
+    if auth.any_account_exists(db):
+        return RedirectResponse("/login", status_code=303)
+    error = ""
+    try:
+        email = _clean_email(email)
+    except ValueError as e:
+        error = str(e)
+    if not error and not (company_name.strip() and name.strip() and email):
+        error = "회사 이름, 이름, 이메일을 모두 입력해 주세요."
+    if not error:
+        error = auth.password_problem(password) or ("" if password == password2 else "비밀번호 확인이 달라요.")
+    if error:
+        return render(request, "setup.html", company_name=company_name, error=error)
+    company = db.scalar(select(Company).order_by(Company.id).limit(1))
+    if company is None:
+        company = Company(name=company_name.strip())
+        db.add(company)
+        db.flush()
+    company.name = company_name.strip()[:200]
+    # 명부에 같은 이메일(없으면 같은 이름)이 있으면 그 사람을 관리자로 만들어요.
+    person = db.scalar(select(Person).where(Person.company_id == company.id, Person.email == email).limit(1))
+    if person is None:
+        person = db.scalar(select(Person).where(
+            Person.company_id == company.id, Person.name == name.strip(), Person.email == "").limit(1))
+    if person is None:
+        person = Person(company_id=company.id, name=name.strip()[:100])
+        db.add(person)
+    person.name, person.email, person.active = name.strip()[:100], email, True
+    person.is_admin = True
+    person.password_hash = auth.hash_password(password)
+    db.flush()
+    return _login_response(db, request, person, otp_ok=False)
+
+
+@app.get("/login")
+def login_form(request: Request, next: str = "/", db: Session = Depends(get_db)):
+    if not auth.any_account_exists(db):
+        return RedirectResponse("/setup", status_code=303)
+    return render(request, "login.html", next=next, error="", email="")
+
+
+@app.post("/login")
+def login_submit(
+    request: Request,
+    email: str = Form(""),
+    password: str = Form(""),
+    next: str = Form("/"),
+    db: Session = Depends(get_db),
+):
+    email = email.strip().lower()
+    fail = "이메일 또는 비밀번호가 맞지 않아요."
+    person = db.scalar(
+        select(Person).where(Person.email == email, Person.password_hash != "", Person.active.is_(True)).limit(1)
+    ) if email else None
+    if person is not None and auth.aware(person.locked_until) and auth.aware(person.locked_until) > auth.now():
+        return render(request, "login.html", next=next, email=email,
+                      error=f"비밀번호를 여러 번 틀려서 잠시 잠겼어요. {auth.LOCK_MINUTES}분 뒤에 다시 해 주세요.")
+    if person is None or not auth.verify_password(password, person.password_hash):
+        if person is not None:
+            person.failed_logins += 1
+            if person.failed_logins >= auth.MAX_FAILED_LOGINS:
+                person.locked_until = auth.now() + auth.timedelta(minutes=auth.LOCK_MINUTES)
+                person.failed_logins = 0
+            db.commit()
+        return render(request, "login.html", next=next, email=email, error=fail)
+    return _login_response(db, request, person, otp_ok=False, next_url=next)
+
+
+@app.get("/login/otp")
+def login_otp_form(request: Request, db: Session = Depends(get_db)):
+    sess = auth.get_session(db, request)
+    if sess is None:
+        return RedirectResponse("/login", status_code=303)
+    return render(request, "login_otp.html", error="")
+
+
+@app.post("/login/otp")
+def login_otp_submit(request: Request, code: str = Form(""), db: Session = Depends(get_db)):
+    sess = auth.get_session(db, request)
+    if sess is None:
+        return RedirectResponse("/login", status_code=303)
+    person = sess.person
+    if auth.aware(person.locked_until) and auth.aware(person.locked_until) > auth.now():
+        return render(request, "login_otp.html", error=f"여러 번 틀려서 잠시 잠겼어요. {auth.LOCK_MINUTES}분 뒤에 다시 해 주세요.")
+    if not auth.verify_totp(person.totp_secret, code):
+        person.failed_logins += 1
+        if person.failed_logins >= auth.MAX_FAILED_LOGINS:
+            person.locked_until = auth.now() + auth.timedelta(minutes=auth.LOCK_MINUTES)
+            person.failed_logins = 0
+        db.commit()
+        return render(request, "login_otp.html", error="인증 앱의 6자리 숫자가 맞지 않아요.")
+    sess.otp_ok = True
+    person.failed_logins, person.last_login_at = 0, utcnow()
+    db.commit()
+    return RedirectResponse("/", status_code=303)
+
+
+@app.post("/logout")
+def logout(request: Request, db: Session = Depends(get_db)):
+    sess = auth.get_session(db, request)
+    if sess is not None:
+        db.delete(sess)
+        db.commit()
+    resp = RedirectResponse("/login", status_code=303)
+    resp.delete_cookie(auth.COOKIE_NAME)
+    return resp
+
+
+def _person_by_invite(db: Session, token: str) -> Person | None:
+    person = db.scalar(select(Person).where(Person.invite_token_hash == auth.token_hash(token)).limit(1))
+    if person is None or not person.active or not person.invite_expires:
+        return None
+    if auth.aware(person.invite_expires) < auth.now():
+        return None
+    return person
+
+
+@app.get("/invite/{token}")
+def invite_form(token: str, request: Request, db: Session = Depends(get_db)):
+    person = _person_by_invite(db, token)
+    return render(request, "invite.html", person=person, token=token, error="")
+
+
+@app.post("/invite/{token}")
+def invite_submit(
+    token: str, request: Request, password: str = Form(""), password2: str = Form(""),
+    db: Session = Depends(get_db),
+):
+    person = _person_by_invite(db, token)
+    if person is None:
+        return render(request, "invite.html", person=None, token=token, error="")
+    error = auth.password_problem(password) or ("" if password == password2 else "비밀번호 확인이 달라요.")
+    if error:
+        return render(request, "invite.html", person=person, token=token, error=error)
+    person.password_hash = auth.hash_password(password)
+    person.invite_token_hash, person.invite_expires = "", None
+    person.failed_logins, person.locked_until = 0, None
+    # 비밀번호를 바꾸면 다른 곳에 로그인된 것은 모두 끊어요.
+    for old in db.scalars(select(LoginSession).where(LoginSession.person_id == person.id)).all():
+        db.delete(old)
+    db.flush()
+    return _login_response(db, request, person, otp_ok=False)
+
+
+@app.get("/account")
+def account_page(
+    request: Request, msg: str = "", error: str = "", otp_required: int = 0,
+    db: Session = Depends(get_db), me: Person = Depends(current_user),
+):
+    setup_secret, qr = "", ""
+    if not me.totp_enabled:
+        # OTP 등록용 비밀값을 만들어 두고 (아직 켜지지 않음) QR로 보여 줘요.
+        if not me.totp_secret:
+            me.totp_secret = auth.new_totp_secret()
+            db.commit()
+        setup_secret = me.totp_secret
+        qr = auth.qr_svg(auth.otpauth_uri(me.totp_secret, me.email))
+    return render(request, "account.html", active="account", msg=msg, error=error,
+                  otp_required=bool(otp_required), setup_secret=setup_secret, qr=qr)
+
+
+def _account_back(msg: str = "", error: bool = False) -> RedirectResponse:
+    return RedirectResponse(f"/account?{'error' if error else 'msg'}={quote(msg)}", status_code=303)
+
+
+@app.post("/account/password")
+def change_password(
+    request: Request, current: str = Form(""), password: str = Form(""), password2: str = Form(""),
+    db: Session = Depends(get_db), me: Person = Depends(current_user),
+):
+    if not auth.verify_password(current, me.password_hash):
+        return _account_back("지금 비밀번호가 맞지 않아요.", error=True)
+    error = auth.password_problem(password) or ("" if password == password2 else "새 비밀번호 확인이 달라요.")
+    if error:
+        return _account_back(error, error=True)
+    me.password_hash = auth.hash_password(password)
+    this = auth.get_session(db, request)
+    for old in db.scalars(select(LoginSession).where(LoginSession.person_id == me.id)).all():
+        if this is None or old.id != this.id:
+            db.delete(old)
+    db.commit()
+    return _account_back("비밀번호를 바꿨어요. 다른 곳의 로그인은 모두 끊었어요.")
+
+
+@app.post("/account/otp/enable")
+def otp_enable(
+    request: Request, code: str = Form(""), db: Session = Depends(get_db),
+    me: Person = Depends(current_user),
+):
+    if me.totp_enabled:
+        return _account_back("이미 OTP를 쓰고 있어요.")
+    if not auth.verify_totp(me.totp_secret, code):
+        return _account_back("인증 앱의 6자리 숫자가 맞지 않아요. 휴대폰 시간이 맞는지도 확인해 주세요.", error=True)
+    me.totp_enabled = True
+    sess = auth.get_session(db, request)
+    if sess is not None:
+        sess.otp_ok = True
+    db.commit()
+    return _account_back("OTP를 켰어요. 다음 로그인부터 인증 앱 숫자를 물어봐요.")
+
+
+@app.post("/account/otp/disable")
+def otp_disable(
+    password: str = Form(""), db: Session = Depends(get_db), me: Person = Depends(current_user),
+):
+    if me.company.otp_required:
+        return _account_back("회사에서 OTP를 필수로 정해서 끌 수 없어요.", error=True)
+    if not auth.verify_password(password, me.password_hash):
+        return _account_back("비밀번호가 맞지 않아요.", error=True)
+    me.totp_enabled, me.totp_secret = False, ""
+    db.commit()
+    return _account_back("OTP를 껐어요.")
 
 
 # ---------- 홈 ----------
 @app.get("/")
-def home(request: Request, db: Session = Depends(get_db)):
-    company = current_company(db)
+def home(request: Request, db: Session = Depends(get_db), me: Person = Depends(current_user)):
+    company = me.company
     recent = db.scalars(
-        select(Record)
-        .join(Project)
-        .where(Project.company_id == company.id)
+        _scope(select(Record).join(Project), me)
         .options(selectinload(Record.project), selectinload(Record.timestamps),
                  selectinload(Record.signatures))
         .order_by(Record.id.desc())
         .limit(10)
     ).all()
-    project_count = len(company.projects)
+    project_count = len(db.scalars(_scope(select(Project.id), me)).all())
+    # 서명 대기: 내가 지금 서명하거나 점검해야 하는 기록 수
     pending = db.scalars(
-        select(Record)
-        .join(Project)
-        .where(Project.company_id == company.id)
-        .options(selectinload(Record.signatures))
+        _scope(select(Record).join(Project), me)
+        .options(
+            selectinload(Record.project).selectinload(Project.members),
+            selectinload(Record.signatures),
+            selectinload(Record.writer_member),
+        )
     ).all()
-    pending_count = sum(1 for r in pending if r.sign_status != "done")
+    pending_count = sum(
+        1 for r in pending
+        if any(m.person_id == me.id for m in eligible_signers(r, "write") + eligible_signers(r, "review"))
+    )
     return render(
         request, "home.html", active="home", company=company, recent=recent,
         project_count=project_count, pending_count=pending_count,
@@ -229,13 +551,13 @@ def _active_people(db: Session, company: Company) -> list[Person]:
 
 
 @app.get("/settings")
-def settings_home():
+def settings_home(me: Person = Depends(admin_user)):
     return RedirectResponse("/settings/people", status_code=303)
 
 
 @app.get("/settings/people")
-def people_page(request: Request, msg: str = "", error: str = "", db: Session = Depends(get_db)):
-    company = current_company(db)
+def people_page(request: Request, msg: str = "", error: str = "", db: Session = Depends(get_db), me: Person = Depends(admin_user)):
+    company = me.company
     people = db.scalars(
         select(Person)
         .where(Person.company_id == company.id)
@@ -251,10 +573,10 @@ def add_people(
     email: str = Form(""),
     department: str = Form(""),
     bulk: str = Form(""),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db), me: Person = Depends(admin_user),
 ):
     """한 명 추가 또는 여러 줄 한꺼번에 추가 (한 줄에: 이름, 이메일, 부서)."""
-    company = current_company(db)
+    company = me.company
     rows = []
     if name.strip():
         rows.append((name, email, department))
@@ -282,11 +604,11 @@ def add_people(
     return _people_back(msg, error=not added)
 
 
-def _get_person(db: Session, person_id: int) -> Person:
+def _get_person(db: Session, me: Person, person_id: int) -> Person:
     person = db.scalar(
         select(Person).where(Person.id == person_id).options(selectinload(Person.memberships))
     )
-    if person is None or person.company_id != current_company(db).id:
+    if person is None or person.company_id != me.company_id:
         raise HTTPException(404, "구성원을 찾을 수 없어요.")
     return person
 
@@ -297,9 +619,9 @@ def edit_person(
     name: str = Form(""),
     email: str = Form(""),
     department: str = Form(""),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db), me: Person = Depends(admin_user),
 ):
-    person = _get_person(db, person_id)
+    person = _get_person(db, me, person_id)
     if not name.strip():
         return _people_back("이름을 입력해 주세요.", error=True)
     try:
@@ -317,12 +639,14 @@ def edit_person(
 
 
 @app.post("/settings/people/{person_id}/deactivate")
-def deactivate_person(person_id: int, db: Session = Depends(get_db)):
-    """퇴사 등: 사용 중지. 참여 중인 프로젝트도 모두 '참여 종료'가 됩니다."""
-    person = _get_person(db, person_id)
+def deactivate_person(person_id: int, db: Session = Depends(get_db), me: Person = Depends(admin_user)):
+    """퇴사 등: 사용 중지. 참여 중인 프로젝트도 모두 '참여 종료'가 되고, 로그인도 막혀요."""
+    person = _get_person(db, me, person_id)
+    if person.id == me.id:
+        return _people_back("본인은 사용 중지할 수 없어요.", error=True)
     for m in person.memberships:
         if m.active and m.role == "leader":
-            project = _get_project(db, m.project_id)
+            project = _get_project(db, me, m.project_id)
             if len(project.leaders) <= 1:
                 return _people_back(
                     f"{person.name} 님은 '{project.name}'의 유일한 연구책임자예요. "
@@ -332,21 +656,84 @@ def deactivate_person(person_id: int, db: Session = Depends(get_db)):
         if m.active:
             m.active, m.left_at = False, now
     person.active, person.left_at = False, now
+    person.invite_token_hash, person.invite_expires = "", None
+    for old in db.scalars(select(LoginSession).where(LoginSession.person_id == person.id)).all():
+        db.delete(old)
     db.commit()
     return _people_back(f"{person.name} 님을 사용 중지했어요. 이미 올린 기록은 그대로 남아요.")
 
 
 @app.post("/settings/people/{person_id}/activate")
-def activate_person(person_id: int, db: Session = Depends(get_db)):
-    person = _get_person(db, person_id)
+def activate_person(person_id: int, db: Session = Depends(get_db), me: Person = Depends(admin_user)):
+    person = _get_person(db, me, person_id)
     person.active, person.left_at = True, None
     db.commit()
     return _people_back(f"{person.name} 님을 다시 사용으로 바꿨어요. 프로젝트에는 다시 추가해 주세요.")
 
 
+@app.post("/settings/people/{person_id}/invite")
+def make_invite(
+    person_id: int, request: Request, db: Session = Depends(get_db), me: Person = Depends(admin_user),
+):
+    """초대(처음 비밀번호 정하기) 또는 비밀번호 재설정 링크를 만들어요. 관리자가 복사해서 전달해요."""
+    person = _get_person(db, me, person_id)
+    if not person.active:
+        return _people_back("사용 중지된 사람은 초대할 수 없어요.", error=True)
+    if not person.email:
+        return _people_back(f"{person.name} 님의 이메일을 먼저 입력해 주세요. 이메일이 로그인 아이디예요.", error=True)
+    other = db.scalar(select(Person).where(
+        Person.email == person.email, Person.id != person.id, Person.password_hash != "").limit(1))
+    if other is not None:
+        return _people_back(f"{person.email} 은(는) 다른 회사 계정에서 이미 쓰고 있어요.", error=True)
+    token = auth.new_token()
+    person.invite_token_hash = auth.token_hash(token)
+    person.invite_expires = auth.now() + auth.timedelta(days=auth.INVITE_DAYS)
+    db.commit()
+    link = str(request.base_url).rstrip("/") + f"/invite/{token}"
+    kind = "비밀번호 재설정" if person.password_hash else "초대"
+    return render(request, "invite_link.html", active="settings", person=person, link=link, kind=kind,
+                  days=auth.INVITE_DAYS)
+
+
+@app.post("/settings/people/{person_id}/admin")
+def toggle_admin(person_id: int, make: int = Form(0), db: Session = Depends(get_db), me: Person = Depends(admin_user)):
+    person = _get_person(db, me, person_id)
+    if not make and person.id == me.id:
+        return _people_back("본인의 관리자 권한은 스스로 뺄 수 없어요. 다른 관리자에게 부탁해 주세요.", error=True)
+    person.is_admin = bool(make)
+    db.commit()
+    return _people_back(f"{person.name} 님을 {'기업 관리자로 지정' if make else '일반 구성원으로 변경'}했어요.")
+
+
+@app.post("/settings/people/{person_id}/reset-otp")
+def reset_otp(person_id: int, db: Session = Depends(get_db), me: Person = Depends(admin_user)):
+    """휴대폰을 잃어버린 사람의 OTP를 초기화해요. 다음 로그인 때 다시 등록해요."""
+    person = _get_person(db, me, person_id)
+    person.totp_enabled, person.totp_secret = False, ""
+    for old in db.scalars(select(LoginSession).where(LoginSession.person_id == person.id)).all():
+        db.delete(old)
+    db.commit()
+    return _people_back(f"{person.name} 님의 OTP를 초기화했어요.")
+
+
+@app.post("/settings/company")
+def company_settings(
+    name: str = Form(""), otp_required: str = Form(""), db: Session = Depends(get_db),
+    me: Person = Depends(admin_user),
+):
+    company = me.company
+    if otp_required and not me.totp_enabled:
+        return _people_back("OTP 필수를 켜려면 먼저 내 정보에서 본인 OTP를 켜 주세요.", error=True)
+    if name.strip():
+        company.name = name.strip()[:200]
+    company.otp_required = bool(otp_required)
+    db.commit()
+    return _people_back("회사 설정을 저장했어요." + (" 모든 구성원이 다음 화면부터 OTP를 등록해야 해요." if company.otp_required else ""))
+
+
 # ---------- 프로젝트 ----------
-def _get_project(db: Session, project_id: int) -> Project:
-    company = current_company(db)
+def _get_project(db: Session, me: Person, project_id: int) -> Project:
+    company = me.company
     project = db.scalar(
         select(Project)
         .where(Project.id == project_id)
@@ -356,6 +743,8 @@ def _get_project(db: Session, project_id: int) -> Project:
         )
     )
     if project is None or project.company_id != company.id:
+        raise HTTPException(404, "프로젝트를 찾을 수 없어요.")
+    if not me.is_admin and _my_membership(project, me) is None:
         raise HTTPException(404, "프로젝트를 찾을 수 없어요.")
     return project
 
@@ -380,11 +769,10 @@ def _add_membership(db: Session, project: Project, person: Person, role: str) ->
 
 
 @app.get("/projects")
-def projects(request: Request, error: str = "", db: Session = Depends(get_db)):
-    company = current_company(db)
+def projects(request: Request, error: str = "", db: Session = Depends(get_db), me: Person = Depends(current_user)):
+    company = me.company
     rows = db.scalars(
-        select(Project)
-        .where(Project.company_id == company.id)
+        _scope(select(Project), me)
         .options(selectinload(Project.records), selectinload(Project.members))
         .order_by(Project.id.desc())
     ).all()
@@ -395,13 +783,13 @@ def projects(request: Request, error: str = "", db: Session = Depends(get_db)):
 
 
 @app.post("/projects")
-async def create_project(request: Request, db: Session = Depends(get_db)):
+async def create_project(request: Request, db: Session = Depends(get_db), me: Person = Depends(admin_user)):
     """새 프로젝트. 화면의 구성원 목록에서 사람마다 role_<번호> 로 역할이 넘어와요."""
     form = await request.form()
     name = str(form.get("name", "")).strip()
     if not name:
         raise HTTPException(400, "과제명을 입력해 주세요.")
-    company = current_company(db)
+    company = me.company
     people = {p.id: p for p in _active_people(db, company)}
     picks = []
     for key, value in form.items():
@@ -430,15 +818,17 @@ async def create_project(request: Request, db: Session = Depends(get_db)):
 
 @app.get("/projects/{project_id}")
 def project_detail(
-    project_id: int, request: Request, msg: str = "", error: str = "", db: Session = Depends(get_db)
+    project_id: int, request: Request, msg: str = "", error: str = "", db: Session = Depends(get_db), me: Person = Depends(current_user)
 ):
-    project = _get_project(db, project_id)
+    project = _get_project(db, me, project_id)
     ended = [m for m in project.members if not m.active]
     in_project = {m.person_id for m in project.active_members}
-    candidates = [p for p in _active_people(db, current_company(db)) if p.id not in in_project]
+    candidates = [p for p in _active_people(db, me.company) if p.id not in in_project]
+    mine = _my_membership(project, me)
+    can_manage = me.is_admin or bool(mine and mine.role == "leader")
     return render(
         request, "project.html", active="projects", project=project, ended=ended,
-        candidates=candidates, msg=msg, error=error,
+        candidates=candidates, msg=msg, error=error, can_manage=can_manage,
     )
 
 
@@ -448,9 +838,10 @@ def edit_project(
     name: str = Form(...),
     start_date: str = Form(""),
     end_date: str = Form(""),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db), me: Person = Depends(current_user),
 ):
-    project = _get_project(db, project_id)
+    project = _get_project(db, me, project_id)
+    _require_manager(project, me)
     if not name.strip():
         return _back(project_id, "과제명을 입력해 주세요.", error=True)
     project.name = name.strip()
@@ -465,9 +856,10 @@ def add_member(
     project_id: int,
     person_id: int | None = Form(None),
     role: str = Form("member"),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db), me: Person = Depends(current_user),
 ):
-    project = _get_project(db, project_id)
+    project = _get_project(db, me, project_id)
+    _require_manager(project, me)
     if role not in ROLES:
         return _back(project_id, "역할을 골라 주세요.", error=True)
     person = db.get(Person, person_id) if person_id else None
@@ -492,8 +884,9 @@ def _is_last_leader(project: Project, member: ProjectMember) -> bool:
 
 
 @app.post("/projects/{project_id}/members/{member_id}/role")
-def change_role(project_id: int, member_id: int, role: str = Form(...), db: Session = Depends(get_db)):
-    project = _get_project(db, project_id)
+def change_role(project_id: int, member_id: int, role: str = Form(...), db: Session = Depends(get_db), me: Person = Depends(current_user)):
+    project = _get_project(db, me, project_id)
+    _require_manager(project, me)
     member = _get_member(project, member_id)
     if role not in ROLES:
         return _back(project_id, "역할을 골라 주세요.", error=True)
@@ -505,8 +898,9 @@ def change_role(project_id: int, member_id: int, role: str = Form(...), db: Sess
 
 
 @app.post("/projects/{project_id}/members/{member_id}/leave")
-def member_leave(project_id: int, member_id: int, db: Session = Depends(get_db)):
-    project = _get_project(db, project_id)
+def member_leave(project_id: int, member_id: int, db: Session = Depends(get_db), me: Person = Depends(current_user)):
+    project = _get_project(db, me, project_id)
+    _require_manager(project, me)
     member = _get_member(project, member_id)
     if _is_last_leader(project, member):
         return _back(project_id, "연구책임자는 최소 1명 있어야 해요. 다른 사람을 먼저 연구책임자로 지정해 주세요.", error=True)
@@ -517,8 +911,9 @@ def member_leave(project_id: int, member_id: int, db: Session = Depends(get_db))
 
 
 @app.post("/projects/{project_id}/members/{member_id}/rejoin")
-def member_rejoin(project_id: int, member_id: int, db: Session = Depends(get_db)):
-    project = _get_project(db, project_id)
+def member_rejoin(project_id: int, member_id: int, db: Session = Depends(get_db), me: Person = Depends(current_user)):
+    project = _get_project(db, me, project_id)
+    _require_manager(project, me)
     member = _get_member(project, member_id)
     if member.person and not member.person.active:
         return _back(project_id, f"{member.name} 님은 구성원 명부에서 사용 중지 상태예요. 설정에서 먼저 다시 사용으로 바꿔 주세요.", error=True)
@@ -532,14 +927,16 @@ def member_rejoin(project_id: int, member_id: int, db: Session = Depends(get_db)
 
 # ---------- 기록 올리기 ----------
 @app.get("/upload")
-def upload_form(request: Request, project_id: int | None = None, db: Session = Depends(get_db)):
-    company = current_company(db)
+def upload_form(request: Request, project_id: int | None = None, db: Session = Depends(get_db), me: Person = Depends(current_user)):
+    company = me.company
     rows = db.scalars(
         select(Project)
         .where(Project.company_id == company.id)
         .options(selectinload(Project.members))
         .order_by(Project.id.desc())
     ).all()
+    # 내가 연구책임자·참여연구원으로 참여 중인 프로젝트에만 올릴 수 있어요.
+    rows = [p for p in rows if any(m.person_id == me.id for m in p.writers)]
     return render(request, "upload.html", active="upload", projects=rows, selected_id=project_id)
 
 
@@ -558,20 +955,19 @@ def _save_upload(upload: UploadFile, folder: Path, name: str) -> Path:
 @app.post("/upload")
 def upload(
     project_id: int = Form(...),
-    writer_member_id: int | None = Form(None),
     memo: str = Form(""),
     plan: str = Form("free"),
     sign_now: str = Form(""),
     file: UploadFile = File(...),
     user_pdf: UploadFile | None = File(None),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db), me: Person = Depends(current_user),
 ):
-    company = current_company(db)
-    project = _get_project(db, project_id)
-    # 기록자는 이 프로젝트의 연구책임자·참여연구원 중 한 명이어야 해요 (열람자는 못 올려요).
-    writer = next((m for m in project.writers if m.id == writer_member_id), None)
+    company = me.company
+    project = _get_project(db, me, project_id)
+    # 기록자 = 로그인한 나. 이 프로젝트의 연구책임자·참여연구원이어야 해요 (열람자는 못 올려요).
+    writer = next((m for m in project.writers if m.person_id == me.id), None)
     if writer is None:
-        raise HTTPException(400, "기록자를 참여자 목록에서 골라 주세요. 열람자는 기록을 올릴 수 없어요.")
+        raise HTTPException(403, "이 프로젝트에 연구책임자나 참여연구원으로 참여 중이어야 기록을 올릴 수 있어요.")
     writer_name = writer.name
     if not file.filename:
         raise HTTPException(400, "파일을 골라 주세요.")
@@ -639,8 +1035,8 @@ def upload(
 
 
 # ---------- 기록 상세와 내려받기 ----------
-def _get_record(db: Session, record_id: int) -> Record:
-    company = current_company(db)
+def _get_record(db: Session, me: Person, record_id: int) -> Record:
+    company = me.company
     record = db.scalar(
         select(Record)
         .where(Record.id == record_id)
@@ -653,20 +1049,22 @@ def _get_record(db: Session, record_id: int) -> Record:
     )
     if record is None or record.project.company_id != company.id:
         raise HTTPException(404, "기록을 찾을 수 없어요.")
+    if not me.is_admin and _my_membership(record.project, me) is None:
+        raise HTTPException(404, "기록을 찾을 수 없어요.")
     return record
 
 
 @app.get("/records/{record_id}")
 def record_detail(
     record_id: int, request: Request, new: int = 0, msg: str = "", error: str = "",
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db), me: Person = Depends(current_user),
 ):
-    record = _get_record(db, record_id)
+    record = _get_record(db, me, record_id)
     return render(
         request, "record.html", active="archive", record=record, is_new=bool(new),
         warn_ratio=config.TEXT_MISSING_WARN_RATIO, msg=msg, error=error,
-        can_write=eligible_signers(record, "write"),
-        can_review=eligible_signers(record, "review"),
+        can_write=[m for m in eligible_signers(record, "write") if m.person_id == me.id],
+        can_review=[m for m in eligible_signers(record, "review") if m.person_id == me.id],
     )
 
 
@@ -678,8 +1076,8 @@ def _stored(record: Record, name: str) -> Path:
 
 
 @app.get("/records/{record_id}/original")
-def download_original(record_id: int, db: Session = Depends(get_db)):
-    record = _get_record(db, record_id)
+def download_original(record_id: int, db: Session = Depends(get_db), me: Person = Depends(current_user)):
+    record = _get_record(db, me, record_id)
     folder = Path(record.storage_dir)
     original = next(folder.glob("original*"), None)
     if original is None:
@@ -688,8 +1086,8 @@ def download_original(record_id: int, db: Session = Depends(get_db)):
 
 
 @app.get("/records/{record_id}/pdf")
-def download_pdf(record_id: int, db: Session = Depends(get_db)):
-    record = _get_record(db, record_id)
+def download_pdf(record_id: int, db: Session = Depends(get_db), me: Person = Depends(current_user)):
+    record = _get_record(db, me, record_id)
     if record.pdf_source == "original":
         return download_original(record_id, db)
     path = _stored(record, "bundle.pdf")
@@ -697,9 +1095,9 @@ def download_pdf(record_id: int, db: Session = Depends(get_db)):
 
 
 @app.get("/records/{record_id}/proof")
-def download_proof(record_id: int, db: Session = Depends(get_db)):
+def download_proof(record_id: int, db: Session = Depends(get_db), me: Person = Depends(current_user)):
     """증명 파일 묶음(zip): 묶음 기록 + 시간 증명서 + 확인 방법 안내."""
-    record = _get_record(db, record_id)
+    record = _get_record(db, me, record_id)
     folder = Path(record.storage_dir)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -799,21 +1197,21 @@ def _add_signature(db: Session, record: Record, project: Project, member: Projec
 def sign_record(
     record_id: int,
     kind: str = Form(...),
-    member_id: int = Form(...),
-    confirm_name: str = Form(""),
+    password: str = Form(""),
     comment: str = Form(""),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db), me: Person = Depends(current_user),
 ):
-    record = _get_record(db, record_id)
+    record = _get_record(db, me, record_id)
     back = f"/records/{record_id}"
     if kind not in SIGN_KIND:
         raise HTTPException(400, "서명 종류가 이상해요.")
-    member = next((m for m in eligible_signers(record, kind) if m.id == member_id), None)
+    member = next((m for m in eligible_signers(record, kind) if m.person_id == me.id), None)
     if member is None:
-        msg = "지금 이 사람은 이 서명을 할 수 없어요."
+        msg = "지금 이 서명을 할 수 없어요."
         return RedirectResponse(f"{back}?error={quote(msg)}", status_code=303)
-    if confirm_name.replace(" ", "") != member.name.replace(" ", ""):
-        msg = f"서명 확인을 위해 본인 이름({member.name})을 정확히 입력해 주세요."
+    # 서명은 본인 확인을 위해 비밀번호를 한 번 더 입력해요.
+    if not auth.verify_password(password, me.password_hash):
+        msg = "서명하려면 내 비밀번호를 정확히 입력해 주세요."
         return RedirectResponse(f"{back}?error={quote(msg)}", status_code=303)
     _add_signature(db, record, record.project, member, kind, comment)
     db.commit()
@@ -822,20 +1220,12 @@ def sign_record(
 
 
 @app.get("/inbox")
-def inbox(request: Request, person_id: int | None = None, db: Session = Depends(get_db)):
-    """서명함. 로그인(5단계) 전이라 '누구로 볼지'를 고르고, 브라우저에 기억해 둬요."""
-    company = current_company(db)
-    people = _active_people(db, company)
-    if person_id is None:
-        cookie = request.cookies.get("eln_as", "")
-        person_id = int(cookie) if cookie.isdigit() else None
-    me = next((p for p in people if p.id == person_id), None)
+def inbox(request: Request, db: Session = Depends(get_db), me: Person = Depends(current_user)):
+    """서명함: 로그인한 내가 서명할 기록, 점검할 기록, 서명한 기록."""
     to_write, to_review, done = [], [], []
-    if me:
+    if True:
         records = db.scalars(
-            select(Record)
-            .join(Project)
-            .where(Project.company_id == company.id)
+            _scope(select(Record).join(Project), me)
             .options(
                 selectinload(Record.project).selectinload(Project.members),
                 selectinload(Record.signatures),
@@ -851,20 +1241,15 @@ def inbox(request: Request, person_id: int | None = None, db: Session = Depends(
                 to_review.append(r)
             elif any(sig.person_id == me.id for sig in r.signatures):
                 done.append(r)
-    resp = render(request, "inbox.html", active="inbox", people=people, me=me,
+    return render(request, "inbox.html", active="inbox",
                   to_write=to_write, to_review=to_review, done=done[:50])
-    if me:
-        resp.set_cookie("eln_as", str(me.id), max_age=60 * 60 * 24 * 365, samesite="lax")
-    return resp
 
 
 # ---------- 기록 보관함 ----------
-def _archive_records(db: Session, company: Company, q: str, project_id: int | None,
+def _archive_records(db: Session, me: Person, q: str, project_id: int | None,
                      status: str = "", limit: int | None = 500) -> list[Record]:
     stmt = (
-        select(Record)
-        .join(Project)
-        .where(Project.company_id == company.id)
+        _scope(select(Record).join(Project), me)
         .options(selectinload(Record.project), selectinload(Record.timestamps),
                  selectinload(Record.signatures))
         .order_by(Record.id.desc())
@@ -887,13 +1272,11 @@ def _archive_records(db: Session, company: Company, q: str, project_id: int | No
 @app.get("/archive")
 def archive(
     request: Request, q: str = "", project_id: int | None = None, status: str = "",
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db), me: Person = Depends(current_user),
 ):
-    company = current_company(db)
-    rows = _archive_records(db, company, q, project_id, status)
-    project_rows = db.scalars(
-        select(Project).where(Project.company_id == company.id).order_by(Project.id.desc())
-    ).all()
+    company = me.company
+    rows = _archive_records(db, me, q, project_id, status)
+    project_rows = db.scalars(_scope(select(Project), me).order_by(Project.id.desc())).all()
     return render(
         request, "archive.html", active="archive", records=rows, projects=project_rows,
         q=q, project_id=project_id, status=status,
@@ -902,11 +1285,11 @@ def archive(
 
 @app.get("/archive/export.xlsx")
 def archive_export(
-    q: str = "", project_id: int | None = None, status: str = "", db: Session = Depends(get_db)
+    q: str = "", project_id: int | None = None, status: str = "", db: Session = Depends(get_db), me: Person = Depends(current_user)
 ):
     """보관함에서 보고 있는 목록을 그대로 엑셀 파일로 내려줍니다 (개수 제한 없음)."""
-    company = current_company(db)
-    rows = _archive_records(db, company, q, project_id, status, limit=None)
+    company = me.company
+    rows = _archive_records(db, me, q, project_id, status, limit=None)
     data = excel.records_workbook(rows, company.name, kst)
     stamp = kst(utcnow())[:10].replace("-", "")
     filename = quote(f"LeanELN_기록목록_{stamp}.xlsx")
@@ -919,20 +1302,18 @@ def archive_export(
 
 # ---------- 파일 검증 ----------
 @app.get("/verify")
-def verify_form(request: Request):
+def verify_form(request: Request, me: Person = Depends(current_user)):
     return render(request, "verify.html", active="verify", result=None)
 
 
 @app.post("/verify")
-def verify(request: Request, file: UploadFile = File(...), db: Session = Depends(get_db)):
+def verify(request: Request, file: UploadFile = File(...), db: Session = Depends(get_db), me: Person = Depends(current_user)):
     with tempfile.TemporaryDirectory() as tmp:
         path = _save_upload(file, Path(tmp), "check")
         digest = sha256_file(path)
-    company = current_company(db)
+    company = me.company
     record = db.scalar(
-        select(Record)
-        .join(Project)
-        .where(Project.company_id == company.id)
+        _scope(select(Record).join(Project), me)
         .where(
             or_(
                 Record.original_sha256 == digest,

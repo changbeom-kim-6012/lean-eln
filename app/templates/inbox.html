@@ -2,16 +2,7 @@
 {% block title %}서명함 · Lean ELN{% endblock %}
 {% block content %}
 <h1>서명함</h1>
-<form class="card" method="get" action="/inbox" style="display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end">
-  <label style="flex: 1 1 260px">누구의 서명함을 볼까요?
-    <select name="person_id" onchange="this.form.submit()">
-      <option value="">사람을 고르세요</option>
-      {% for p in people %}<option value="{{ p.id }}" {{ 'selected' if me and me.id == p.id }}>{{ p.label }}</option>{% endfor %}
-    </select>
-  </label>
-  <noscript><button class="btn" type="submit">보기</button></noscript>
-  <span class="hint" style="flex: 2 1 260px">로그인(5단계)이 생기면 자동으로 본인 서명함이 열려요. 지금은 고른 사람을 이 브라우저가 기억해요.</span>
-</form>
+<div class="muted">{{ me.name }} 님의 서명함이에요.</div>
 
 {% if me %}
 {% for title, rows, hint in [

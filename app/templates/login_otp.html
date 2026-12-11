@@ -1,0 +1,13 @@
+{% extends "base_plain.html" %}
+{% block title %}OTP 확인 · Lean ELN{% endblock %}
+{% block content %}
+<h1>OTP 확인</h1>
+<p class="muted">휴대폰 인증 앱에 보이는 6자리 숫자를 입력해 주세요.</p>
+{% if error %}<div class="box-warn">{{ error }}</div>{% endif %}
+<form class="stack card" method="post" action="/login/otp">
+  <label>6자리 숫자<input name="code" required inputmode="numeric" pattern="[0-9 ]{6,7}" autocomplete="one-time-code" autofocus></label>
+  <button class="btn" type="submit">확인</button>
+</form>
+<form method="post" action="/logout"><button class="btn light small" type="submit">다른 계정으로 로그인</button></form>
+<p class="hint">휴대폰을 잃어버렸으면 관리자에게 "OTP 초기화"를 요청해 주세요.</p>
+{% endblock %}

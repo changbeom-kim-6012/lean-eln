@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block title %}내 정보 · Lean ELN{% endblock %}
+{% block content %}
+<h1>내 정보</h1>
+{% if otp_required and not me.totp_enabled %}<div class="box-warn">회사에서 OTP를 필수로 정했어요. 아래에서 OTP를 등록해야 다른 화면을 쓸 수 있어요.</div>{% endif %}
+{% if msg %}<div class="box-ok">{{ msg }}</div>{% endif %}
+{% if error %}<div class="box-warn">{{ error }}</div>{% endif %}
+<section class="card">
+  <h2>계정</h2>
+  <div>{{ me.company.name }} · <b>{{ me.name }}</b> · {{ me.email }} · {{ '기업 관리자' if me.is_admin else '구성원' }}</div>
+  <div class="hint">마지막 로그인: {{ me.last_login_at | kst }}</div>
+</section>
+
+<section class="card">
+  <h2>OTP (휴대폰 인증 앱) {% if me.totp_enabled %}<span class="ok">사용 중</span>{% else %}<span class="warn">꺼짐</span>{% endif %}</h2>
+  {% if me.totp_enabled %}
+    <p class="muted">로그인할 때 비밀번호 다음에 인증 앱의 6자리 숫자를 물어봐요.</p>
+    {% if not me.company.otp_required %}
+    <form class="add-member add-member-2" method="post" action="/account/otp/disable">
+      <label>OTP를 끄려면 비밀번호 입력<input type="password" name="password" required autocomplete="current-password"></label>
+      <span></span>
+      <button class="btn light" type="submit">OTP 끄기</button>
+    </form>
+    {% endif %}
+  {% else %}
+    <ol class="steps">
+      <li>휴대폰에 인증 앱을 설치해요 (Google Authenticator, Microsoft Authenticator, 네이버 앱의 OTP 등).</li>
+      <li>앱에서 "QR 코드 스캔"으로 아래 그림을 찍어요. 찍기 어려우면 아래 글자를 직접 입력해요.</li>
+      <li>앱에 나온 6자리 숫자를 넣고 "OTP 켜기"를 눌러요.</li>
+    </ol>
+    <div class="otp-setup">
+      <div class="qr">{{ qr | safe }}</div>
+      <div>
+        <div class="hint">직접 입력용 글자</div>
+        <div class="mono" style="font-size: 15px">{{ setup_secret }}</div>
+        <form class="stack" method="post" action="/account/otp/enable" style="margin-top: 14px">
+          <label>앱에 나온 6자리 숫자<input name="code" required inputmode="numeric" pattern="[0-9 ]{6,7}" autocomplete="one-time-code"></label>
+          <div><button class="btn" type="submit">OTP 켜기</button></div>
+        </form>
+      </div>
+    </div>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>비밀번호 바꾸기</h2>
+  <form class="stack" method="post" action="/account/password" style="max-width: 420px">
+    <input type="hidden" name="username" value="{{ me.email }}" autocomplete="username">
+    <label>지금 비밀번호<input type="password" name="current" required autocomplete="current-password"></label>
+    <label>새 비밀번호 (10자 이상, 글자와 숫자 섞기)<input type="password" name="password" required minlength="10" autocomplete="new-password"></label>
+    <label>새 비밀번호 확인<input type="password" name="password2" required minlength="10" autocomplete="new-password"></label>
+    <div><button class="btn light" type="submit">바꾸기</button></div>
+  </form>
+</section>
+{% endblock %}

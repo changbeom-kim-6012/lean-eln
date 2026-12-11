@@ -6,6 +6,7 @@
 - ProjectMember: 프로젝트 참여자와 역할 (연구책임자 / 참여연구원 / 열람자)
 - Record: 한 번 올린 기록 = 원본 파일 + PDF 묶음
 - Timestamp: 기록 묶음에 찍힌 시간 증명 (타임스탬프 서버 1곳당 1개)
+- LoginSession: 로그인 상태 (브라우저 쿠키 하나 = 한 줄)
 - Signature: 기록자 서명 / 연구책임자 점검 서명 (서명에도 시간 증명을 받아요)
 """
 from datetime import date, datetime, timezone
@@ -25,6 +26,8 @@ class Company(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(200))
+    # 회사 전체에 OTP(휴대폰 인증 앱)를 꼭 쓰게 할지
+    otp_required: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     projects: Mapped[list["Project"]] = relationship(back_populates="company")
@@ -48,8 +51,24 @@ class Person(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     left_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    # ----- 로그인 (5단계) -----
+    is_admin: Mapped[bool] = mapped_column(Boolean, default=False)  # 기업 관리자
+    password_hash: Mapped[str] = mapped_column(String(300), default="")
+    totp_secret: Mapped[str] = mapped_column(String(64), default="")
+    totp_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    # 초대·비밀번호 재설정 링크 (링크 자체가 아니라 지문만 저장)
+    invite_token_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
+    invite_expires: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    failed_logins: Mapped[int] = mapped_column(Integer, default=0)
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     company: Mapped[Company] = relationship(back_populates="people")
     memberships: Mapped[list["ProjectMember"]] = relationship(back_populates="person")
+
+    @property
+    def can_login(self) -> bool:
+        return bool(self.active and self.email and self.password_hash)
 
     @property
     def label(self) -> str:
@@ -259,3 +278,20 @@ class Timestamp(Base):
     error: Mapped[str] = mapped_column(Text, default="")
 
     record: Mapped[Record] = relationship(back_populates="timestamps")
+
+
+class LoginSession(Base):
+    """로그인 상태. 브라우저 쿠키에는 무작위 열쇠를 넣고, 여기에는 그 지문만 저장해요."""
+
+    __tablename__ = "login_sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    person_id: Mapped[int] = mapped_column(ForeignKey("people.id"), index=True)
+    otp_ok: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    ip: Mapped[str] = mapped_column(String(64), default="")
+    user_agent: Mapped[str] = mapped_column(String(300), default="")
+
+    person: Mapped[Person] = relationship()

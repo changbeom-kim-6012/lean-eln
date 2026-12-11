@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}{{ kind }} 링크 · Lean ELN{% endblock %}
+{% block content %}
+<h1>{{ kind }} 링크</h1>
+<section class="card" style="max-width: 760px">
+  <p><b>{{ person.name }}</b> 님({{ person.email }})에게 아래 링크를 메신저나 메일로 보내 주세요. 링크를 연 사람이 비밀번호를 정하고 바로 로그인해요.</p>
+  <div class="box-info mono" id="link" style="font-size: 14px">{{ link }}</div>
+  <div class="row" style="margin-top: 12px; justify-content: flex-start">
+    <button class="btn" type="button" onclick="navigator.clipboard.writeText(document.getElementById('link').innerText); this.innerText='복사했어요'">링크 복사</button>
+    <a class="btn light" href="/settings/people">구성원 명부로</a>
+  </div>
+  <p class="hint">링크는 {{ days }}일 동안, 한 번만 쓸 수 있어요. 새 링크를 만들면 이전 링크는 못 써요. 이 링크는 다시 보여 주지 않으니 지금 복사해 주세요.</p>
+</section>
+{% endblock %}

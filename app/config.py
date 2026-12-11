@@ -45,3 +45,6 @@ CONVERT_TIMEOUT = int(os.environ.get("CONVERT_TIMEOUT", "180"))
 
 # 한 번에 올릴 수 있는 파일 최대 크기 (기본 200MB)
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", str(200 * 1024 * 1024)))
+
+# 바깥에서 접속하는 주소 (회사 추가 명령이 초대 링크를 만들 때 써요). 예: https://app.example.co.kr
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "http://localhost:8080").rstrip("/")

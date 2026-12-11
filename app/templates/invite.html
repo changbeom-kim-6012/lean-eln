@@ -1,0 +1,19 @@
+{% extends "base_plain.html" %}
+{% block title %}비밀번호 정하기 · Lean ELN{% endblock %}
+{% block content %}
+{% if not person %}
+<h1>링크를 쓸 수 없어요</h1>
+<div class="box-warn">이 링크는 만료됐거나 이미 사용됐어요. 관리자에게 새 링크를 요청해 주세요.</div>
+<p><a href="/login">로그인 화면으로</a></p>
+{% else %}
+<h1>비밀번호 정하기</h1>
+<p class="muted">{{ person.company.name }} · {{ person.name }} 님 ({{ person.email }})</p>
+{% if error %}<div class="box-warn">{{ error }}</div>{% endif %}
+<form class="stack card" method="post" action="/invite/{{ token }}">
+  <input type="hidden" name="username" value="{{ person.email }}" autocomplete="username">
+  <label>새 비밀번호 (10자 이상, 글자와 숫자 섞기)<input type="password" name="password" required minlength="10" autocomplete="new-password" autofocus></label>
+  <label>새 비밀번호 확인<input type="password" name="password2" required minlength="10" autocomplete="new-password"></label>
+  <button class="btn" type="submit">저장하고 시작하기</button>
+</form>
+{% endif %}
+{% endblock %}
